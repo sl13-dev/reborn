@@ -672,7 +672,9 @@ impl Engine {
                     }
                 }
                 None => {
-                    if let Some(san) = &mut sanitizer {
+                    if raw_pos >= record.size
+                        && let Some(san) = &mut sanitizer
+                    {
                         let mut tail = Vec::new();
                         san.finish(&mut tail);
                         if !tail.is_empty() {
@@ -1190,6 +1192,19 @@ async fn open_source(
     }
 }
 
+fn is_matroska_file(name: &str, media_info: Option<&MediaProbeInfo>) -> bool {
+    if media_info.is_some_and(|m| matches!(m.container_ext.as_str(), "mkv" | "webm")) {
+        return true;
+    }
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("mkv")
+            || ext.eq_ignore_ascii_case("webm")
+            || ext.eq_ignore_ascii_case("mka")
+            || ext.eq_ignore_ascii_case("mks")
+            || ext.eq_ignore_ascii_case("mk3d")
+    })
+}
+
 #[allow(clippy::type_complexity)]
 async fn read_loop(
     ctx: &Ctx,
@@ -1212,13 +1227,30 @@ async fn read_loop(
     let seg_size = ctx.cfg.segment_size;
     let k = rec.confirmed_contiguous.min(ctx.total);
     let k_bytes = (k * seg_size).min(ctx.size);
+    // Preserve already-persisted streaming probe metadata across resumes.
+    let mut persisted_media_info: Option<reborn_media::MediaProbeInfo> = rec
+        .media_info
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok());
+
+    // MkvSanitizer is a stateful EBML parser: resuming mid-file would leave
+    // trailing Tags unsanitized and fail CRC checks if Info/Tags straddled the
+    // resume boundary. Re-read Matroska containers from byte 0 so confirmed
+    // segments are verified and skipped without re-uploading.
+    let must_read_from_start = k > 0
+        && ctx.cfg.obfuscation.should_sanitize_media()
+        && is_matroska_file(&ctx.original_name, persisted_media_info.as_ref());
 
     // Restore hash state at boundary k, if any.
-    let restored = match (&rec.sha_state, rec.crc_state) {
-        (Some(s), Some(c)) if k > 0 && s.total_len == k_bytes => ResumableSha256::restore(s)
-            .ok()
-            .map(|h| (h, crc32fast::Hasher::new_with_initial_len(c, k_bytes))),
-        _ => None,
+    let restored = if must_read_from_start {
+        None
+    } else {
+        match (&rec.sha_state, rec.crc_state) {
+            (Some(s), Some(c)) if k > 0 && s.total_len == k_bytes => ResumableSha256::restore(s)
+                .ok()
+                .map(|h| (h, crc32fast::Hasher::new_with_initial_len(c, k_bytes))),
+            _ => None,
+        }
     };
     let (mut sha, mut crc, mut hashed_from) = match restored {
         Some((h, c)) => (h, c, k),
@@ -1276,11 +1308,6 @@ async fn read_loop(
     // whenever we read from offset 0.
     let mut sample_hasher =
         (!ctx.is_in_memory && opened.start_offset == 0).then(|| SampleHasher::new(ctx.size));
-    // Preserve already-persisted streaming probe metadata across mid-file resumes.
-    let mut persisted_media_info: Option<reborn_media::MediaProbeInfo> = rec
-        .media_info
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok());
     // Streaming header probe runs BEFORE MkvSanitizer wipes container Title.
     let mut media_probe = (!ctx.is_in_memory
         && opened.start_offset == 0
@@ -1415,9 +1442,12 @@ async fn read_loop(
                         }
                     }
                     other => {
-                        // On clean EOF, flush any trailing bytes buffered by the
+                        // On true EOF, flush any trailing bytes buffered by the
                         // container sanitizer before checking for truncation.
+                        // Never finish on a premature EOF before `ctx.size`, as
+                        // reopening must keep parsing remaining MKV elements.
                         if other.is_none()
+                            && raw_pos >= ctx.size
                             && let Some(san) = &mut sanitizer
                         {
                             let mut tail = Vec::new();

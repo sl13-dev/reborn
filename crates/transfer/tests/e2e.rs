@@ -1348,3 +1348,252 @@ async fn par2_interrupted_during_volume_upload_and_before_commit_recovers_cleanl
         Par2SetState::Complete
     );
 }
+
+fn synthetic_mkv_with_trailing_tags(cluster_bytes: usize) -> Vec<u8> {
+    fn enc_id(id: u32) -> Vec<u8> {
+        let b = id.to_be_bytes();
+        let i = b.iter().position(|&x| x != 0).unwrap_or(3);
+        b[i..].to_vec()
+    }
+    fn enc_sz(len: usize) -> Vec<u8> {
+        for w in 1usize..=8 {
+            if (len as u64) <= (1u64 << (7 * w)) - 2 {
+                let v = (1u64 << (7 * w)) | (len as u64);
+                return (0..w)
+                    .map(|i| ((v >> (8 * (w - 1 - i))) & 0xFF) as u8)
+                    .collect();
+            }
+        }
+        unreachable!()
+    }
+    fn elem(id: u32, payload: &[u8]) -> Vec<u8> {
+        [enc_id(id), enc_sz(payload.len()), payload.to_vec()].concat()
+    }
+
+    let ebml = elem(0x1A45_DFA3, &elem(0x4282, b"matroska"));
+    let info_body = [
+        elem(0x7BA9, b"Secret.Release.Title.2026-GRP"),
+        elem(0x4D80, b"libebml v1.4.5"),
+        elem(0x5741, b"mkvmerge v86.0"),
+        elem(0x73A4, &[0xAB; 16]),
+    ]
+    .concat();
+    let info_crc = crc32fast::hash(&info_body);
+    let info = elem(
+        0x1549_A966,
+        &[elem(0xBF, &info_crc.to_le_bytes()), info_body].concat(),
+    );
+    let cluster = elem(0x1F43_B675, &vec![0x5Au8; cluster_bytes]);
+    let simple_tag = elem(
+        0x67C8,
+        &[
+            elem(0x45A3, b"ENCODER"),
+            elem(0x4487, b"SecretMuxer-TrailingTag-999"),
+        ]
+        .concat(),
+    );
+    let tag = elem(0x7373, &simple_tag);
+    let tags = elem(0x1254_C367, &tag);
+    let seg_body = [info, cluster, tags].concat();
+    [ebml, elem(0x1853_8067, &seg_body)].concat()
+}
+
+#[tokio::test]
+async fn mkv_sanitization_survives_premature_eof_and_reopen() {
+    use reborn_providers::{ByteSource, OpenedStream, SourceError, Validators};
+    use std::sync::atomic::AtomicUsize;
+
+    struct DroppingSource {
+        data: Vec<u8>,
+        /// Cut points (byte offsets) where the stream ends early once.
+        cuts: Vec<usize>,
+        opens: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ByteSource for DroppingSource {
+        async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+            let n = self.opens.fetch_add(1, Ordering::SeqCst);
+            let start = (offset as usize).min(self.data.len());
+            let end = self
+                .cuts
+                .get(n)
+                .copied()
+                .map(|c| c.clamp(start, self.data.len()))
+                .unwrap_or(self.data.len());
+            let chunks: Vec<Result<bytes::Bytes, SourceError>> = self.data[start..end]
+                .chunks(16_384)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            Ok(OpenedStream {
+                start_offset: start as u64,
+                range_supported: true,
+                validators: Validators {
+                    size: Some(self.data.len() as u64),
+                    ..Default::default()
+                },
+                name_hints: Default::default(),
+                stream: Box::pin(futures::stream::iter(chunks)),
+            })
+        }
+    }
+
+    let mkv = synthetic_mkv_with_trailing_tags(200_000);
+    // Cut 1: right inside the Info element (~60 bytes in).
+    // Cut 2: partway through the Cluster before trailing Tags.
+    let src = Arc::new(DroppingSource {
+        data: mkv.clone(),
+        cuts: vec![60, 120_000],
+        opens: AtomicUsize::new(0),
+    });
+
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
+    let out = transfer_job(
+        &e,
+        "job-mkv-drop",
+        vec![FileInput {
+            file_id: "mkv-drop-1".into(),
+            job_id: "job-mkv-drop".into(),
+            file_index: 0,
+            file_count: 1,
+            original_name: "Secret.Release.2026.mkv".into(),
+            path: vec![],
+            size: mkv.len() as u64,
+            source: src.clone(),
+        }],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(src.opens.load(Ordering::SeqCst) >= 3);
+
+    let mut rebuilt = Vec::new();
+    let d = download_file(&nntp_cfg(&m), &out.nzb.files[0], Some(&mut rebuilt))
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), mkv.len());
+    assert_eq!(d.sha256, out.manifest.files[0].sha256);
+    let text = String::from_utf8_lossy(&rebuilt);
+    assert!(!text.contains("Secret.Release.Title"));
+    assert!(!text.contains("mkvmerge"));
+    assert!(!text.contains("SecretMuxer-TrailingTag"));
+}
+
+#[tokio::test]
+async fn mkv_resume_from_checkpoint_sanitizes_trailing_tags() {
+    use reborn_providers::{ByteSource, OpenedStream, SourceError, Validators};
+
+    struct SlowMemSource {
+        data: Vec<u8>,
+        delay: Duration,
+    }
+    #[async_trait::async_trait]
+    impl ByteSource for SlowMemSource {
+        async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+            let start = (offset as usize).min(self.data.len());
+            let delay = self.delay;
+            let pieces: Vec<bytes::Bytes> = self.data[start..]
+                .chunks(32_768)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            let stream = futures::stream::unfold(pieces.into_iter(), move |mut it| async move {
+                let next = it.next()?;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Some((Ok(next), it))
+            });
+            Ok(OpenedStream {
+                start_offset: start as u64,
+                range_supported: true,
+                validators: Validators {
+                    size: Some(self.data.len() as u64),
+                    ..Default::default()
+                },
+                name_hints: Default::default(),
+                stream: Box::pin(stream),
+            })
+        }
+    }
+
+    let mkv = synthetic_mkv_with_trailing_tags(1_200_000);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mkv_resume.db");
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+
+    // First run: cancel once at least 3 segments are confirmed.
+    {
+        let e = engine(&m, CheckpointStore::open(&db).unwrap());
+        let ctl = TransferControl::new();
+        let p = Arc::new(Progress::default());
+        let c2 = ctl.clone();
+        let p2 = Arc::clone(&p);
+        tokio::spawn(async move {
+            while p2.segments_confirmed.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            c2.cancel();
+        });
+        let r = transfer_job(
+            &e,
+            "job-mkv-res",
+            vec![FileInput {
+                file_id: "mkv-res-1".into(),
+                job_id: "job-mkv-res".into(),
+                file_index: 0,
+                file_count: 1,
+                original_name: "Resumed.Film.2026.mkv".into(),
+                path: vec![],
+                size: mkv.len() as u64,
+                source: Arc::new(SlowMemSource {
+                    data: mkv.clone(),
+                    delay: Duration::from_millis(15),
+                }),
+            }],
+            &ctl,
+            &[p],
+        )
+        .await;
+        assert!(matches!(r, Err(TransferError::Cancelled)), "{r:?}");
+    }
+    let first_posts = m.state.posts_accepted.load(Ordering::SeqCst);
+    assert!(first_posts >= 3);
+
+    // Resume: confirmed segments are skipped (not re-posted) and trailing Tags
+    // are still sanitized.
+    let e2 = engine(&m, CheckpointStore::open(&db).unwrap());
+    let out = transfer_job(
+        &e2,
+        "job-mkv-res",
+        vec![FileInput {
+            file_id: "mkv-res-1".into(),
+            job_id: "job-mkv-res".into(),
+            file_index: 0,
+            file_count: 1,
+            original_name: "Resumed.Film.2026.mkv".into(),
+            path: vec![],
+            size: mkv.len() as u64,
+            source: Arc::new(SlowMemSource {
+                data: mkv.clone(),
+                delay: Duration::ZERO,
+            }),
+        }],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(out.files[0].skipped >= 3);
+    assert_eq!(m.state.duplicates_rejected.load(Ordering::SeqCst), 0);
+
+    let mut rebuilt = Vec::new();
+    let d = download_file(&nntp_cfg(&m), &out.nzb.files[0], Some(&mut rebuilt))
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), mkv.len());
+    assert_eq!(d.sha256, out.manifest.files[0].sha256);
+    let text = String::from_utf8_lossy(&rebuilt);
+    assert!(!text.contains("Secret.Release.Title"));
+    assert!(!text.contains("SecretMuxer-TrailingTag"));
+}
