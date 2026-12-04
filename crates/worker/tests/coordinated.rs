@@ -680,3 +680,72 @@ async fn worker_reuses_binary_duplicate_from_different_link_without_posting() {
         "second link must not post a single article to NNTP"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_error_on_one_worker_requeues_job_for_another() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 180_000u64;
+    let url = origin.add("shared", FileSpec::new(size, 77));
+    ad.add_link(
+        "https://hoster.example/shared",
+        MockLink {
+            filename: "shared.bin".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store
+        .import_links("https://hoster.example/shared", 0, api::now())
+        .unwrap();
+
+    // Worker 1 has an invalid AllDebrid key: it must stop itself with an
+    // account error while releasing the job as retryable, not permanently failed.
+    let (bad_worker, _d1) = worker(&c, &ad, &nntp, "bad-key-worker").await;
+    bad_worker
+        .secrets
+        .set(names::ALLDEBRID_API_KEY, &Secret::new("expired-key"))
+        .unwrap();
+    let stop1 = CancellationToken::new();
+    let client1 = Arc::new(coordinated::client_for(&bad_worker).unwrap());
+    let err = coordinated::run_loop(Arc::clone(&bad_worker), client1, stop1, timing(), None)
+        .await
+        .expect_err("worker with bad credentials must stop with an account error");
+    assert!(err.is_account_problem(), "{err:?}");
+
+    let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        jobs[0].state, "retrying",
+        "job must remain retryable for healthy workers"
+    );
+
+    // Worker 2 has valid credentials and completes the requeued job.
+    let (good_worker, _d2) = worker(&c, &ad, &nntp, "healthy-worker").await;
+    let stop2 = CancellationToken::new();
+    let client2 = Arc::new(coordinated::client_for(&good_worker).unwrap());
+    let h2 = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&good_worker),
+        client2,
+        stop2.clone(),
+        timing(),
+        None,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if c.store.stats(api::now(), 300).unwrap().jobs_completed == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "requeued job was not completed by healthy worker"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop2.cancel();
+    assert!(h2.await.unwrap().is_ok());
+}

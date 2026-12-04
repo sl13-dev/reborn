@@ -637,11 +637,11 @@ impl AllDebridProvider {
                 ) =>
             {
                 // Maybe a redirector / folder link: expand it.
-                let expanded = self
-                    .client
-                    .redirector(link)
-                    .await
-                    .map_err(|_| map_error(e))?;
+                let expanded = match self.client.redirector(link).await {
+                    Ok(v) => v,
+                    Err(err) if err.is_transient() || err.is_account_problem() => return Err(err),
+                    Err(_) => return Err(map_error(e)),
+                };
                 if expanded.is_empty() {
                     return Err(map_error(e));
                 }
@@ -660,17 +660,21 @@ impl AllDebridProvider {
         }
         let mut files = Vec::with_capacity(links.len());
         for i in links {
-            let name = match i.filename.filter(|n| !is_placeholder_name(n)) {
-                Some(n) => n,
-                None => self
-                    .real_name(&i.link)
-                    .await
-                    .unwrap_or_else(|| "file".into()),
-            };
+            let mut name = i.filename.filter(|n| !is_placeholder_name(n));
+            let mut size = i.size;
+            if name.is_none() || size.is_none() {
+                let (probed_name, probed_size) = self.real_meta(&i.link, name.is_none()).await;
+                if name.is_none() {
+                    name = probed_name;
+                }
+                if size.is_none() {
+                    size = probed_size;
+                }
+            }
             files.push(SourceFile {
-                name,
+                name: name.unwrap_or_else(|| "file".into()),
                 path: vec![],
-                size: i.size,
+                size,
                 source_file_id: Some(i.link),
             });
         }
@@ -695,27 +699,40 @@ impl AllDebridProvider {
                 error: None,
                 ..info
             }),
+            Err(err) if err.is_transient() || err.is_account_problem() => Err(err),
             Err(_) => Err(infos_err
                 .as_ref()
                 .map_or_else(|| SourceError::Unavailable("link down".into()), map_error)),
         }
     }
 
-    /// Real file name when `link/infos` gave none or a placeholder: the
-    /// `link/unlock` name, then the download server's `Content-Disposition`,
-    /// then the last segment of the download URL. Only headers are read.
-    async fn real_name(&self, hoster_link: &str) -> Option<String> {
-        let (url, unlocked) = self.client.download_url(hoster_link).await.ok()?;
-        if let Some(n) = unlocked.filename.filter(|n| !is_placeholder_name(n)) {
-            return Some(n);
+    /// Real file name and size when `link/infos` gave none or a placeholder:
+    /// the `link/unlock` response first, then the download server's
+    /// `Content-Disposition`, URL path, and `Content-Length`. Only headers are read.
+    async fn real_meta(&self, hoster_link: &str, need_name: bool) -> (Option<String>, Option<u64>) {
+        let Ok((url, unlocked)) = self.client.download_url(hoster_link).await else {
+            return (None, None);
+        };
+        let mut name = unlocked.filename.filter(|n| !is_placeholder_name(n));
+        let mut size = unlocked.filesize;
+        if (!need_name || name.is_some()) && size.is_some() {
+            return (name, size);
         }
         let src =
             HttpByteSource::with_client(self.client.http.clone(), url, self.client.cfg.policy);
-        let hints = src.open(0).await.ok()?.name_hints;
-        [hints.content_disposition, hints.url_path]
-            .into_iter()
-            .flatten()
-            .find(|n| !is_placeholder_name(n))
+        if let Ok(opened) = src.open(0).await {
+            if name.is_none() {
+                let hints = opened.name_hints;
+                name = [hints.content_disposition, hints.url_path]
+                    .into_iter()
+                    .flatten()
+                    .find(|n| !is_placeholder_name(n));
+            }
+            if size.is_none() {
+                size = opened.validators.size;
+            }
+        }
+        (name, size)
     }
 }
 
