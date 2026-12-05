@@ -103,6 +103,8 @@ pub const SHARED_UPLOAD_LEASE_SECS: u64 = 120;
 pub struct SharedUploadRequest {
     pub group: String,
     pub session: String,
+    /// Advances for each resize or withdrawal. Renewals repeat the grant's value.
+    pub generation: u32,
     pub account_connections: u16,
     /// Zero withdraws this worker from the group.
     pub local_connections: u16,

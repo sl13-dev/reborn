@@ -14,9 +14,11 @@ impl Store {
     ) -> Result<SharedUploadGrant, StoreError> {
         if !reborn_protocol::valid_upload_group(&req.group)
             || !reborn_protocol::valid_upload_group(&req.session)
+            || req.generation == 0
             || !(1..=100).contains(&req.account_connections)
             || req.local_connections > req.account_connections
             || (req.local_connections == 0 && !req.released)
+            || (req.released && !req.resize)
         {
             return Err(StoreError::Invalid("invalid shared upload request".into()));
         }
@@ -26,12 +28,19 @@ impl Store {
             "DELETE FROM shared_upload_grants WHERE expires_at <= ?1",
             [now],
         )?;
-        let existing: Option<(String, String, u16)> = tx.query_row(
-            "SELECT group_id, session_id, connections FROM shared_upload_grants WHERE worker_id = ?1",
-            [worker], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let existing: Option<(String, String, u16, u32)> = tx.query_row(
+            "SELECT group_id, session_id, connections, generation FROM shared_upload_grants WHERE worker_id = ?1",
+            [worker], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ).optional()?;
-        if let Some((group, session, _)) = &existing
-            && (group != &req.group || session != &req.session)
+        let valid_generation = match &existing {
+            Some((_, _, _, generation)) if req.resize => req.generation > *generation,
+            Some((_, _, _, generation)) => req.generation == *generation,
+            None => req.resize,
+        };
+        if !valid_generation
+            || existing.as_ref().is_some_and(|(group, session, _, _)| {
+                group != &req.group || session != &req.session
+            })
         {
             return Err(StoreError::LeaseInvalid);
         }
@@ -60,21 +69,20 @@ impl Store {
         } else {
             existing.as_ref().map_or(0, |row| row.2)
         };
-        // A renewal without a live record cannot take slots after expiry.
-        if !req.resize && existing.is_none() {
-            return Err(StoreError::LeaseInvalid);
-        }
         if held > req.local_connections {
             return Err(StoreError::LeaseInvalid);
         }
         tx.execute(
-            "INSERT INTO shared_upload_grants VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(worker_id) DO UPDATE SET local_connections=excluded.local_connections,
+            "INSERT INTO shared_upload_grants (worker_id, group_id, session_id, generation,
+                 account_connections, local_connections, connections, served_at, expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(worker_id) DO UPDATE SET generation=excluded.generation, local_connections=excluded.local_connections,
                  connections=excluded.connections, expires_at=excluded.expires_at",
             params![
                 worker,
                 req.group,
                 req.session,
+                req.generation,
                 req.account_connections,
                 req.local_connections,
                 held,
@@ -155,6 +163,7 @@ mod tests {
         SharedUploadRequest {
             group: "a".repeat(32),
             session: "b".repeat(32),
+            generation: 1,
             account_connections: 20,
             local_connections: 20,
             resize: true,
@@ -169,7 +178,7 @@ mod tests {
         let a = worker(&store, "a");
         let b = worker(&store, "b");
         let mut first = request();
-        let second = SharedUploadRequest {
+        let mut second = SharedUploadRequest {
             session: "c".repeat(32),
             ..request()
         };
@@ -181,10 +190,14 @@ mod tests {
         assert_eq!((renewal.connections, renewal.target), (20, 10));
         first.released = true;
         first.resize = true;
+        first.generation += 1;
         assert_eq!(store.shared_upload(&a, &first, 4).unwrap().connections, 10);
+        second.generation += 1;
         assert_eq!(store.shared_upload(&b, &second, 5).unwrap().connections, 10);
         first.local_connections = 0;
+        first.generation += 1;
         store.shared_upload(&a, &first, 6).unwrap();
+        second.generation += 1;
         assert_eq!(store.shared_upload(&b, &second, 7).unwrap().connections, 20);
     }
 
@@ -195,7 +208,7 @@ mod tests {
         let a = worker(&store, "a");
         let b = worker(&store, "b");
         let first = request();
-        let second = SharedUploadRequest {
+        let mut second = SharedUploadRequest {
             session: "c".repeat(32),
             ..request()
         };
@@ -208,6 +221,7 @@ mod tests {
             store.shared_upload(&b, &second, 119).unwrap().connections,
             0
         );
+        second.generation += 1;
         assert_eq!(
             store.shared_upload(&b, &second, 121).unwrap().connections,
             20
@@ -220,6 +234,53 @@ mod tests {
             store.shared_upload(&a, &late, 122),
             Err(StoreError::LeaseInvalid)
         ));
+    }
+
+    #[test]
+    fn delayed_release_cannot_revoke_a_newer_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("coord.db"), Default::default()).unwrap();
+        let a = worker(&store, "a");
+        let b = worker(&store, "b");
+        let mut first = request();
+        store.shared_upload(&a, &first, 1).unwrap();
+        let old_release = SharedUploadRequest {
+            generation: 2,
+            local_connections: 0,
+            released: true,
+            ..first.clone()
+        };
+        first.generation = 3;
+        assert_eq!(store.shared_upload(&a, &first, 3).unwrap().connections, 20);
+        assert!(matches!(
+            store.shared_upload(&a, &old_release, 4),
+            Err(StoreError::LeaseInvalid)
+        ));
+        assert_eq!(
+            store.shared_upload(&b, &request(), 5).unwrap().connections,
+            0
+        );
+    }
+
+    #[test]
+    fn coordinator_restart_preserves_outstanding_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coord.db");
+        let store = Store::open(&path, Default::default()).unwrap();
+        let a = worker(&store, "a");
+        let b = worker(&store, "b");
+        let mut first = request();
+        assert_eq!(store.shared_upload(&a, &first, 1).unwrap().connections, 20);
+        drop(store);
+
+        let store = Store::open(&path, Default::default()).unwrap();
+        assert_eq!(
+            store.shared_upload(&b, &request(), 2).unwrap().connections,
+            0
+        );
+        first.resize = false;
+        let renewal = store.shared_upload(&a, &first, 3).unwrap();
+        assert_eq!((renewal.connections, renewal.target), (20, 10));
     }
 
     #[test]

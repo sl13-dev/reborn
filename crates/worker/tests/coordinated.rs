@@ -150,6 +150,7 @@ async fn shared_upload_enforces_granted_nntp_cap() {
     let mut request = reborn_protocol::SharedUploadRequest {
         group,
         session: "f".repeat(32),
+        generation: 1,
         account_connections: 2,
         local_connections: 1,
         resize: true,
@@ -188,6 +189,7 @@ async fn shared_upload_enforces_granted_nntp_cap() {
         1
     );
     request.local_connections = 2;
+    request.generation += 1;
     assert_eq!(
         c.store
             .shared_upload(peer_id, &request, api::now())

@@ -397,6 +397,7 @@ CREATE TABLE shared_upload_grants (
     worker_id TEXT PRIMARY KEY REFERENCES workers(id),
     group_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
     account_connections INTEGER NOT NULL,
     local_connections INTEGER NOT NULL,
     connections INTEGER NOT NULL,

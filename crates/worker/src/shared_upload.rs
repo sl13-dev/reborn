@@ -23,6 +23,13 @@ struct Active {
     renewal: JoinHandle<()>,
 }
 
+impl Active {
+    async fn stop(mut self) {
+        self.renewal.abort();
+        let _ = (&mut self.renewal).await;
+    }
+}
+
 impl Drop for Active {
     fn drop(&mut self) {
         self.renewal.abort();
@@ -43,6 +50,7 @@ impl SharedUpload {
             request: SharedUploadRequest {
                 group,
                 session: reborn_core::ids::random_token()[..32].to_owned(),
+                generation: 0,
                 account_connections: profile.max_connections as u16,
                 local_connections: profile.connections() as u16,
                 resize: true,
@@ -64,10 +72,14 @@ impl SharedUpload {
         {
             return Some((usize::from(active.connections), active.lost.clone()));
         }
+        self.request.generation += 1;
         let mut req = self.request.clone();
         if let Some(active) = self.active.take() {
+            let lost = active.lost.clone();
             req.released = active.lost.is_cancelled()
                 || active.target.load(Ordering::Relaxed) < active.connections;
+            active.stop().await;
+            req.released |= lost.is_cancelled();
         }
         if req.released {
             ctx.nntp_pool.close_all().await;
@@ -125,10 +137,12 @@ impl SharedUpload {
     }
 
     pub(crate) async fn withdraw(&mut self, ctx: &WorkerContext, client: &CoordinatorClient) {
-        if self.active.take().is_none() {
+        let Some(active) = self.active.take() else {
             return;
-        }
+        };
+        active.stop().await;
         ctx.nntp_pool.close_all().await;
+        self.request.generation += 1;
         let req = SharedUploadRequest {
             local_connections: 0,
             ..self.request.clone()

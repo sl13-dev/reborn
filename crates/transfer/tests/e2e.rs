@@ -413,6 +413,52 @@ async fn resumes_after_interruption_with_range() {
 }
 
 #[tokio::test]
+async fn cancellation_during_post_closes_socket_and_reconciles_on_retry() {
+    let origin = HttpOrigin::start().await;
+    origin.add("one.bin", FileSpec::new(SEG, 83));
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    m.push_faults([Some(Fault::DelayAcknowledgement(Duration::from_secs(30)))]);
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
+    let control = TransferControl::new();
+    let stop = async {
+        while m.article_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        control.cancel();
+    };
+    let progress = [Arc::new(Progress::default())];
+    let job = transfer_job(
+        &e,
+        "job-1",
+        vec![input(&origin, "one.bin", SEG, "interrupted-post")],
+        &control,
+        &progress,
+    );
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(job, stop) })
+            .await
+            .expect("cancel without waiting for the NNTP acknowledgement");
+    assert!(matches!(result, Err(TransferError::Cancelled)));
+    assert_eq!(progress[0].snapshot().connections_open, 0);
+
+    let outcome = transfer_job(
+        &e,
+        "job-1",
+        vec![input(&origin, "one.bin", SEG, "interrupted-post")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.files[0].record.sha256,
+        Some(synthetic::sha256_hex(83, SEG))
+    );
+    assert_eq!(m.state.posts_received.load(Ordering::SeqCst), 1);
+    assert_eq!(m.state.stat_commands.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn resumes_after_interruption_without_range() {
     resume_case(false).await;
 }

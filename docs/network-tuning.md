@@ -40,9 +40,9 @@ la configuración. El comando sin argumentos muestra si está activada y
 de colaborador. El coordinador recibe el identificador aleatorio y los
 límites, nunca el host, el usuario ni la contraseña de NNTP.
 
-El reparto es equitativo y aprovecha la capacidad que deja libre un equipo
-con un límite individual más bajo. Un worker solo puede usar hasta su tope
-individual. Si entra otro, la reducción se aplica entre trabajos. El
+El coordinador distribuye el cupo a partes iguales entre los workers activos
+hasta el tope individual de cada uno y reparte la capacidad sobrante entre
+los demás. Si entra otro, la reducción se aplica entre trabajos. El
 coordinador reasigna conexiones después de que su dueño cierre el pool o
 caduque su reserva. Ante la pérdida de renovación, el worker cancela su
 transferencia antes del plazo del coordinador. La renovación mantiene la
@@ -55,6 +55,10 @@ La reserva sólo coordina los workers del mismo grupo. Da de alta todos los
 clientes de Reborn que vayan a compartir ese cupo antes de activarlo. Las
 conexiones que el proveedor aún cuente después de una desconexión dependen
 de su propio tiempo de expiración.
+
+El reparto actual usa los cupos y la disponibilidad de los workers. La
+comparación con el reparto fijo y el ajuste por rendimiento medido están
+pendientes.
 
 ## Comparar ajustes de Linux
 

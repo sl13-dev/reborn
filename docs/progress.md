@@ -449,6 +449,12 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 - **Implementado** en la rama del reparto de conexiones. Workers con la misma
   cuenta y un identificador común reciben cupos del coordinador. La reducción
   se aplica entre trabajos y exige drenar el pool antes de ceder conexiones.
+  Una petición anterior no puede liberar una reserva más reciente de la misma
+  sesión. Si se pierde la reserva, cancelar un `POST` en curso cierra su socket
+  y el siguiente intento comprueba el Message-ID con `STAT`.
+- **Simulado** con el coordinador local y `MockNntp`. El worker respetó su cupo,
+  una liberación tardía conservó la reserva nueva y el reintento de un `POST`
+  interrumpido reutilizó el artículo que el servidor ya había aceptado.
 - **Medición real de referencia** en PC y Oracle, antes de activar el reparto
   automático. El 2026-12-05 sobre las 19:05 CET, con los cupos estáticos de
   26 y 14 conexiones, respectivamente, midieron 45,8 y 37,0 MB/s de subida

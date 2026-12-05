@@ -1993,7 +1993,12 @@ async fn post_loop(
                             _ = ctx.stop.cancelled() => return Ok(()),
                         }),
                     };
-                    match NntpConnection::connect(&ctx.accounts[account]).await {
+                    let connected = tokio::select! {
+                        biased;
+                        _ = ctx.stop.cancelled() => return Ok(()),
+                        result = NntpConnection::connect(&ctx.accounts[account]) => result,
+                    };
+                    match connected {
                         Ok(c) => {
                             conn = Some((c, OpenConn::new(&ctx.progress, token)));
                             reused = false;
@@ -2028,7 +2033,15 @@ async fn post_loop(
                 }
                 let c = &mut conn.as_mut().expect("connected").0;
                 if check_first {
-                    match c.stat(&job.message_id).await {
+                    let status = tokio::select! {
+                        biased;
+                        _ = ctx.stop.cancelled() => {
+                            conn = None;
+                            return Ok(());
+                        }
+                        result = c.stat(&job.message_id) => result,
+                    };
+                    match status {
                         Ok(true) => {
                             reused = false;
                             break;
@@ -2066,7 +2079,17 @@ async fn post_loop(
                 if ctx.stop.is_cancelled() {
                     return Ok(());
                 }
-                match c.post(&article).await {
+                let posted = tokio::select! {
+                    biased;
+                    _ = ctx.stop.cancelled() => {
+                        // The server may still be reading the article. Drop the
+                        // socket and let the next attempt reconcile via STAT.
+                        conn = None;
+                        return Ok(());
+                    }
+                    result = c.post(&article) => result,
+                };
+                match posted {
                     Ok(()) => {
                         reused = false;
                         break;

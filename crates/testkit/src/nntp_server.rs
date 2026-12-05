@@ -36,6 +36,8 @@ pub enum Fault {
     Reject(u16, String),
     /// Reply 240 but never store the article (lost after acceptance).
     AcceptButLose,
+    /// Store the article and delay its acknowledgement.
+    DelayAcknowledgement(std::time::Duration),
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +275,9 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                         let reply = store(cfg, st, raw);
                         if other == Some(Fault::AcceptThenDrop) && reply.starts_with("240") {
                             return Ok(());
+                        }
+                        if let Some(Fault::DelayAcknowledgement(delay)) = other {
+                            tokio::time::sleep(delay).await;
                         }
                         reply
                     }
