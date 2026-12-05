@@ -120,6 +120,84 @@ fn timing() -> LoopTiming {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_upload_enforces_granted_nntp_cap() {
+    use std::sync::atomic::Ordering;
+
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 900_000;
+    let link = "https://hoster.example/shared.bin";
+    ad.add_link(
+        link,
+        MockLink {
+            filename: "shared.bin".into(),
+            size,
+            download_urls: vec![origin.add("shared", FileSpec::new(size, 348))],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store.import_links(link, 0, api::now()).unwrap();
+    let (mut transfer, _dir) = worker(&c, &ad, &nntp, "transfer").await;
+    let (peer, _peer_dir) = worker(&c, &ad, &nntp, "peer").await;
+    let ctx = Arc::get_mut(&mut transfer).unwrap();
+    let group = "e".repeat(32);
+    ctx.config.shared_upload_group = Some(group.clone());
+    ctx.config.source = Some(config::SourceKind::Alldebrid);
+    ctx.config.validate().unwrap();
+    let mut request = reborn_protocol::SharedUploadRequest {
+        group,
+        session: "f".repeat(32),
+        account_connections: 2,
+        local_connections: 1,
+        resize: true,
+        released: false,
+    };
+    let peer_id = peer.config.coordinator.worker_id.as_deref().unwrap();
+    assert_eq!(
+        c.store
+            .shared_upload(peer_id, &request, api::now())
+            .unwrap()
+            .connections,
+        1
+    );
+    let client = Arc::new(coordinated::client_for(&transfer).unwrap());
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(coordinated::run_loop(
+        transfer,
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while c.store.stats(api::now(), 300).unwrap().jobs_completed == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        nntp.state
+            .max_concurrent_connections
+            .load(Ordering::Relaxed),
+        1
+    );
+    request.local_connections = 2;
+    assert_eq!(
+        c.store
+            .shared_upload(peer_id, &request, api::now())
+            .unwrap()
+            .connections,
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_workers_complete_all_jobs_once() {
     let c = coordinator().await;
     let ad = AllDebridMock::start().await;

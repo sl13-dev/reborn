@@ -444,6 +444,20 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   - **Pendiente** la validación del flujo distribuido completo con
     proveedores reales.
 
+## Rendimiento de subida compartida
+
+- **Implementado** en la rama del reparto de conexiones. Workers con la misma
+  cuenta y un identificador común reciben cupos del coordinador. La reducción
+  se aplica entre trabajos y exige drenar el pool antes de ceder conexiones.
+- **Medición real de referencia** en PC y Oracle, antes de activar el reparto
+  automático. El 2026-12-05 sobre las 19:05 CET, con los cupos estáticos de
+  26 y 14 conexiones, respectivamente, midieron 45,8 y 37,0 MB/s de subida
+  en ventanas simultáneas de 54 y 58 s aproximadamente. RTT mediano NNTP de
+  50,6 ms en el PC y 28,9 ms en Oracle. Son medidas del flujo existente.
+- **Pendiente** comparar el rendimiento del reparto dinámico con la misma
+  carga y validar la recuperación ante cortes en producción. La
+  [guía de medición y ajuste TCP](network-tuning.md) describe la prueba.
+
 ## Pendiente (sin bloqueo)
 
 - Verificación completa de coincidencias descargando en streaming desde la UI

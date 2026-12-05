@@ -87,6 +87,37 @@ pub struct RecommendedLimits {
     pub max_upload_bytes_per_sec: Option<u64>,
 }
 
+/// A random identifier known only to workers sharing the posting account.
+pub fn valid_upload_group(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Server retention includes a grace period for the worker to stop posting
+/// and for the provider to observe closed connections after a lost renewal.
+pub const SHARED_UPLOAD_LEASE_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedUploadRequest {
+    pub group: String,
+    pub session: String,
+    pub account_connections: u16,
+    /// Zero withdraws this worker from the group.
+    pub local_connections: u16,
+    /// May take effect only between transfers.
+    pub resize: bool,
+    /// Assert that all connections under the previous grant have been closed.
+    pub released: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedUploadGrant {
+    pub connections: u16,
+    pub target: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimRequest {
     pub protocol_version: u32,

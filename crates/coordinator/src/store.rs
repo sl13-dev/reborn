@@ -392,6 +392,19 @@ CREATE INDEX catalog_nzb ON catalog_files(nzb_id);
 ALTER TABLE workers ADD COLUMN last_upload_bps INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workers ADD COLUMN last_upload_bps_at INTEGER;
 "#,
+    r#"
+CREATE TABLE shared_upload_grants (
+    worker_id TEXT PRIMARY KEY REFERENCES workers(id),
+    group_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    account_connections INTEGER NOT NULL,
+    local_connections INTEGER NOT NULL,
+    connections INTEGER NOT NULL,
+    served_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX shared_upload_group ON shared_upload_grants(group_id);
+"#,
 ];
 
 mod external_nzb;
@@ -399,6 +412,7 @@ mod public_catalog;
 mod replica;
 mod replica_tasks;
 mod rounds;
+mod shared_upload;
 mod spools;
 mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};

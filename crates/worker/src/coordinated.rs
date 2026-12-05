@@ -123,6 +123,15 @@ impl CoordinatorClient {
             .map(|_| ())
     }
 
+    pub(crate) async fn shared_upload(
+        &self,
+        req: &proto::SharedUploadRequest,
+    ) -> Result<proto::SharedUploadGrant, CoordError> {
+        self.post("shared-upload", req, true)
+            .await?
+            .ok_or_else(|| CoordError::Http("no shared upload grant response".into()))
+    }
+
     /// Aggregate network figures (queue, active collaborators, today's totals).
     pub(crate) async fn replica_poll(
         &self,
@@ -642,8 +651,12 @@ pub async fn run_loop_with_updates(
     }));
     let _poller = AbortOnDrop(poller);
     let mut last_claim_woken: Option<String> = None;
+    let mut shared = crate::shared_upload::SharedUpload::new(&ctx);
     loop {
         if stop.is_cancelled() {
+            if let Some(shared) = &mut shared {
+                shared.withdraw(&ctx, &client).await;
+            }
             ctx.nntp_pool.close_all().await;
             let _ = client
                 .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
@@ -658,6 +671,9 @@ pub async fn run_loop_with_updates(
             // A verified update is staged: park safely without claiming
             // another job so the updater restarts immediately.
             ctx.nntp_pool.close_all().await;
+            if let Some(shared) = &mut shared {
+                shared.withdraw(&ctx, &client).await;
+            }
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(Duration::from_secs(1), &stop).await;
             continue;
@@ -665,11 +681,28 @@ pub async fn run_loop_with_updates(
         let avail = ctx.availability().await;
         if !avail.is_available() {
             ctx.nntp_pool.close_all().await;
+            if let Some(shared) = &mut shared {
+                shared.withdraw(&ctx, &client).await;
+            }
             let _ = client.status(status_of(&avail), None).await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(timing.idle_poll, &stop).await;
             continue;
         }
+        let shared_grant = if let Some(shared) = &mut shared {
+            match shared.prepare(&ctx, &client).await {
+                Some((connections, lost)) if connections > 0 && !lost.is_cancelled() => {
+                    Some((connections, lost))
+                }
+                _ => {
+                    let _parked = ParkGuard::enter(&updates.parked);
+                    sleep_or_stop(timing.idle_poll, &stop).await;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let (nzb, hoster) = ctx.source_capabilities();
         let claim = match client.claim(nzb, hoster).await {
             Ok(c) => {
@@ -724,6 +757,9 @@ pub async fn run_loop_with_updates(
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
             ctx.nntp_pool.close_all().await;
+            if let Some(shared) = &mut shared {
+                shared.withdraw(&ctx, &client).await;
+            }
             let wait = Duration::from_secs(claim.retry_after_secs)
                 .clamp(timing.idle_poll, timing.max_idle_poll);
             let _parked = ParkGuard::enter(&updates.parked);
@@ -737,6 +773,21 @@ pub async fn run_loop_with_updates(
             *c.lock().await = Some(Arc::clone(&observer));
         }
         let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
+        let shared_watch = shared_grant.as_ref().map(|(_, lost)| {
+            let lost = lost.clone();
+            let control = control.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                lost.cancelled().await;
+                tracing::warn!("shared upload grant expired; cancelling transfer");
+                control.cancel();
+            }))
+        });
+        if shared_grant
+            .as_ref()
+            .is_some_and(|(_, lost)| lost.is_cancelled())
+        {
+            control.cancel();
+        }
         let hb = spawn_heartbeats(
             Arc::clone(&client),
             a.clone(),
@@ -771,8 +822,10 @@ pub async fn run_loop_with_updates(
                 claim.accepts_par2_companions,
                 Some((&a.job_id, a.replica_generation)),
                 Some(dup_checker),
+                shared_grant.as_ref().map(|(connections, _)| *connections),
             )
             .await;
+        drop(shared_watch);
         hb.abort();
         ctx.status.set_lease(None);
         let reason = *stop_reason.lock().unwrap();
@@ -881,6 +934,9 @@ pub async fn run_loop_with_updates(
         }
         if outcome.is_err() {
             ctx.nntp_pool.close_all().await;
+            if let Some(shared) = &mut shared {
+                shared.withdraw(&ctx, &client).await;
+            }
         }
         outcome?;
     }

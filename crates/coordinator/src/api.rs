@@ -1678,6 +1678,18 @@ async fn index() -> Response {
     crate::admin_ui::index()
 }
 
+async fn shared_upload(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+    Json(request): Json<proto::SharedUploadRequest>,
+) -> ApiResult<Json<proto::SharedUploadGrant>> {
+    Ok(Json(
+        st.store
+            .run(move |s| s.shared_upload(&id, &request, now()))
+            .await?,
+    ))
+}
+
 pub fn router(state: Shared) -> Router {
     let worker = Router::new()
         .route("/status", post(worker_status))
@@ -1686,6 +1698,7 @@ pub fn router(state: Shared) -> Router {
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))
+        .route("/shared-upload", post(shared_upload))
         .route(
             "/replica/poll",
             post(replica_poll).layer(DefaultBodyLimit::max(16 * 1024)),

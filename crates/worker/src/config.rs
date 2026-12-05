@@ -161,6 +161,10 @@ pub struct WorkerConfig {
     /// Automatically download and apply signed updates when idle (default: true).
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+    /// Optional random group identifier for a posting account shared by
+    /// coordinated workers. The other members use the same identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_upload_group: Option<String>,
 }
 
 fn default_auto_update() -> bool {
@@ -184,6 +188,7 @@ impl Default for WorkerConfig {
             obfuscation: ObfuscationConfig::default(),
             par2: Par2Config::default(),
             auto_update: true,
+            shared_upload_group: None,
         }
     }
 }
@@ -344,6 +349,22 @@ impl WorkerConfig {
             && !self.usenet_profiles.iter().any(|p| &p.name == a)
         {
             return inv(format!("source profile '{a}' does not exist"));
+        }
+        if let Some(group) = &self.shared_upload_group {
+            let uploads = self.upload_profiles();
+            if !reborn_protocol::valid_upload_group(group) {
+                return inv(
+                    "shared upload group must be 32 lowercase hexadecimal characters".into(),
+                );
+            }
+            if self.source != Some(SourceKind::Alldebrid)
+                || uploads.len() != 1
+                || self
+                    .checker_profiles()
+                    .any(|checker| checker.same_account(uploads[0]))
+            {
+                return inv("shared upload requires an AllDebrid source, one upload account and separate checker credentials".into());
+            }
         }
         self.schedule.validate().map_err(ConfigError::Invalid)?;
         if let Some(n) = &self.nick

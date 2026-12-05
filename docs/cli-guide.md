@@ -152,6 +152,9 @@ reborn coordinator join https://coordinador.example --name mi-nas --i-consent
 reborn worker
 ```
 
+Si usas la misma cuenta de subida en varios equipos, puedes activar el
+[reparto coordinado de conexiones](network-tuning.md#repartir-el-cupo-de-viper-news-u-otra-cuenta-de-subida).
+
 ### Dejarlo funcionando como servicio (Linux, systemd)
 
 `/etc/systemd/system/reborn-worker.service`:

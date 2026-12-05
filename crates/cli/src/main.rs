@@ -189,6 +189,15 @@ enum CoordCmd {
         #[arg(long, conflicts_with = "nick")]
         clear: bool,
     },
+    /// Share a posting account's connections with other coordinated workers.
+    /// With no arguments, show whether sharing is configured.
+    SharedUpload {
+        /// Same random 32-character lowercase hexadecimal identifier on every worker.
+        group: Option<String>,
+        /// Stop participating in the shared account group.
+        #[arg(long, conflicts_with = "group")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -612,6 +621,24 @@ async fn run(cli: Cli) -> Result<(), String> {
             match &config.nick {
                 Some(n) => println!("✓ Nick: {n} (shared the next time the worker runs)."),
                 None => println!("✓ No nick: you appear as anonymous."),
+            }
+        }
+        Cmd::Coordinator {
+            what: CoordCmd::SharedUpload { group, clear },
+        } => {
+            if group.is_none() && !clear {
+                println!(
+                    "Shared upload: {}",
+                    if config.shared_upload_group.is_some() {
+                        "configured"
+                    } else {
+                        "disabled"
+                    }
+                );
+            } else {
+                config.shared_upload_group = group;
+                config.save(&paths.config_file).map_err(|e| e.to_string())?;
+                println!("Shared upload settings saved. Restart the worker to apply them.");
             }
         }
         Cmd::Worker => {

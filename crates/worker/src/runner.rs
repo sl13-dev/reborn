@@ -365,7 +365,11 @@ impl WorkerContext {
     /// * An NZB job that downloads from an upload account shares it: alone
     ///   it is split adaptively (D35); next to other upload accounts it
     ///   gives half its connections to the download.
-    fn plan_accounts(&self, nzb_job: bool) -> Result<AccountPlan, WorkerError> {
+    fn plan_accounts(
+        &self,
+        nzb_job: bool,
+        shared_connections: Option<usize>,
+    ) -> Result<AccountPlan, WorkerError> {
         let uploads = self.config.upload_profiles();
         if uploads.is_empty() {
             return Err(WorkerError::NotConfigured("Usenet upload profile".into()));
@@ -377,7 +381,13 @@ impl WorkerContext {
         };
         let mut post: Vec<(&UsenetProfile, usize)> = uploads
             .iter()
-            .map(|p| (*p, self.job_connections(p)))
+            .map(|p| {
+                let local = self.job_connections(p);
+                (
+                    *p,
+                    shared_connections.map_or(local, |granted| granted.min(local)),
+                )
+            })
             .collect();
         let shared = source.and_then(|s| post.iter().position(|(p, _)| p.same_account(s)));
         let mut split = None;
@@ -490,8 +500,17 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
-        self.run_link_with_options(link, control, observer, max_attempts, true, None, None)
-            .await
+        self.run_link_with_options(
+            link,
+            control,
+            observer,
+            max_attempts,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Same as [`Self::run_link`], allowing coordinated runs to disable PAR2
@@ -507,7 +526,13 @@ impl WorkerContext {
         par2_allowed: bool,
         replica_generation: Option<(&str, u32)>,
         dup_checker: Option<Arc<dyn DuplicateChecker>>,
+        shared_connections: Option<usize>,
     ) -> Result<JobResult, WorkerError> {
+        if self.config.shared_upload_group.is_some() && shared_connections.is_none_or(|n| n == 0) {
+            return Err(WorkerError::NotConfigured(
+                "coordinated shared upload grant".into(),
+            ));
+        }
         let r = self
             .run_link_inner(
                 link,
@@ -517,6 +542,7 @@ impl WorkerContext {
                 par2_allowed,
                 replica_generation,
                 dup_checker,
+                shared_connections,
             )
             .await;
         match &r {
@@ -538,6 +564,7 @@ impl WorkerContext {
         par2_allowed: bool,
         replica_generation: Option<(&str, u32)>,
         dup_checker: Option<Arc<dyn DuplicateChecker>>,
+        shared_connections: Option<usize>,
     ) -> Result<JobResult, WorkerError> {
         // Respect the simultaneous-transfer limit (queued until a slot frees).
         if let Some(o) = &observer {
@@ -559,7 +586,7 @@ impl WorkerContext {
             .as_deref()
             .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
         // Which accounts post and fetch (see `plan_accounts`).
-        let plan = self.plan_accounts(nzb_link.is_some())?;
+        let plan = self.plan_accounts(nzb_link.is_some(), shared_connections)?;
         let engine = self.engine(&plan, par2_allowed)?;
         let (source, resolved) = if let Some(nzb_link) = nzb_link {
             // Release any idle upload sockets before `resolve_nzb` inspects
