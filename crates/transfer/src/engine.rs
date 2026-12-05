@@ -325,6 +325,24 @@ struct Ctx {
 }
 
 impl Ctx {
+    async fn nntp_until_cancelled<T>(&self, operation: impl Future<Output = T>) -> Option<T> {
+        let mut operation = std::pin::pin!(operation);
+        // Check the lease before polling I/O on a socket that may have woken
+        // after the machine was suspended beyond the coordinator's deadline.
+        let guarded = std::future::poll_fn(|cx| {
+            if self.control.is_cancelled() {
+                std::task::Poll::Ready(None)
+            } else {
+                operation.as_mut().poll(cx).map(Some)
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => None,
+            result = guarded => result,
+        }
+    }
+
     fn seg_len(&self, idx: u64) -> u64 {
         let start = idx * self.cfg.segment_size;
         self.size.saturating_sub(start).min(self.cfg.segment_size)
@@ -1993,10 +2011,11 @@ async fn post_loop(
                             _ = ctx.stop.cancelled() => return Ok(()),
                         }),
                     };
-                    let connected = tokio::select! {
-                        biased;
-                        _ = ctx.stop.cancelled() => return Ok(()),
-                        result = NntpConnection::connect(&ctx.accounts[account]) => result,
+                    let Some(connected) = ctx
+                        .nntp_until_cancelled(NntpConnection::connect(&ctx.accounts[account]))
+                        .await
+                    else {
+                        return Ok(());
                     };
                     match connected {
                         Ok(c) => {
@@ -2033,13 +2052,10 @@ async fn post_loop(
                 }
                 let c = &mut conn.as_mut().expect("connected").0;
                 if check_first {
-                    let status = tokio::select! {
-                        biased;
-                        _ = ctx.stop.cancelled() => {
-                            conn = None;
-                            return Ok(());
-                        }
-                        result = c.stat(&job.message_id) => result,
+                    let Some(status) = ctx.nntp_until_cancelled(c.stat(&job.message_id)).await
+                    else {
+                        conn = None;
+                        return Ok(());
                     };
                     match status {
                         Ok(true) => {
@@ -2079,15 +2095,11 @@ async fn post_loop(
                 if ctx.stop.is_cancelled() {
                     return Ok(());
                 }
-                let posted = tokio::select! {
-                    biased;
-                    _ = ctx.stop.cancelled() => {
-                        // The server may still be reading the article. Drop the
-                        // socket and let the next attempt reconcile via STAT.
-                        conn = None;
-                        return Ok(());
-                    }
-                    result = c.post(&article) => result,
+                let Some(posted) = ctx.nntp_until_cancelled(c.post(&article)).await else {
+                    // The server may still be reading the article. Drop the
+                    // socket and let the next attempt reconcile via STAT.
+                    conn = None;
+                    return Ok(());
                 };
                 match posted {
                     Ok(()) => {

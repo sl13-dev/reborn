@@ -513,6 +513,12 @@ pub struct FailRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseAssignmentRequest {
+    pub assignment_id: String,
+    pub lease_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiErrorBody {
     pub error: String,
     pub code: String,

@@ -32,6 +32,8 @@ pub enum CoordError {
     Unauthorized,
     #[error("coordinator error: {0}")]
     Http(String),
+    #[error("coordinator error: HTTP {0}")]
+    HttpStatus(u16),
     #[error("not joined to a coordinator")]
     NotJoined,
     #[error("consent is required to join a coordinator")]
@@ -109,7 +111,7 @@ impl CoordinatorClient {
                 .map_err(|_| CoordError::Http("invalid coordinator response".into())),
             204 => Ok(None),
             401 | 403 => Err(CoordError::Unauthorized),
-            s => Err(CoordError::Http(format!("HTTP {s}"))),
+            s => Err(CoordError::HttpStatus(s)),
         }
     }
 
@@ -130,6 +132,15 @@ impl CoordinatorClient {
         self.post("shared-upload", req, true)
             .await?
             .ok_or_else(|| CoordError::Http("no shared upload grant response".into()))
+    }
+
+    async fn release_shared_upload_assignment(
+        &self,
+        req: &proto::ReleaseAssignmentRequest,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>("shared-upload/release-assignment", req, true)
+            .await
+            .map(|_| ())
     }
 
     /// Aggregate network figures (queue, active collaborators, today's totals).
@@ -691,9 +702,7 @@ pub async fn run_loop_with_updates(
         }
         let shared_grant = if let Some(shared) = &mut shared {
             match shared.prepare(&ctx, &client).await {
-                Some((connections, lost)) if connections > 0 && !lost.is_cancelled() => {
-                    Some((connections, lost))
-                }
+                Some(grant) if grant.connections > 0 && !grant.is_lost() => Some(grant),
                 _ => {
                     let _parked = ParkGuard::enter(&updates.parked);
                     sleep_or_stop(timing.idle_poll, &stop).await;
@@ -767,27 +776,15 @@ pub async fn run_loop_with_updates(
             continue;
         };
         tracing::info!(job = %a.job_id, attempt = a.attempt, "assignment received");
-        let control = TransferControl::new();
+        let mut control = TransferControl::new();
+        if let Some(grant) = &shared_grant {
+            control = control.with_upload_lease(grant.deadline.clone(), grant.lost.clone());
+        }
         let observer = Arc::new(RunObserver::default());
         if let Some(c) = &current {
             *c.lock().await = Some(Arc::clone(&observer));
         }
         let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
-        let shared_watch = shared_grant.as_ref().map(|(_, lost)| {
-            let lost = lost.clone();
-            let control = control.clone();
-            AbortOnDrop(tokio::spawn(async move {
-                lost.cancelled().await;
-                tracing::warn!("shared upload grant expired; cancelling transfer");
-                control.cancel();
-            }))
-        });
-        if shared_grant
-            .as_ref()
-            .is_some_and(|(_, lost)| lost.is_cancelled())
-        {
-            control.cancel();
-        }
         let hb = spawn_heartbeats(
             Arc::clone(&client),
             a.clone(),
@@ -822,10 +819,29 @@ pub async fn run_loop_with_updates(
                 claim.accepts_par2_companions,
                 Some((&a.job_id, a.replica_generation)),
                 Some(dup_checker),
-                shared_grant.as_ref().map(|(connections, _)| *connections),
+                shared_grant.as_ref().map(|grant| grant.connections),
             )
             .await;
-        drop(shared_watch);
+        let shared_lost = shared_grant.as_ref().is_some_and(|grant| grant.is_lost());
+        if shared_lost && result.is_err() {
+            tracing::warn!(job = %a.job_id, "shared upload grant lost; releasing assignment");
+            let req = proto::ReleaseAssignmentRequest {
+                assignment_id: a.assignment_id.clone(),
+                lease_token: a.lease_token.clone(),
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                client.release_shared_upload_assignment(&req),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "could not release shared upload assignment")
+                }
+                Err(_) => tracing::debug!("shared upload assignment release timed out"),
+            }
+        }
         hb.abort();
         ctx.status.set_lease(None);
         let reason = *stop_reason.lock().unwrap();
@@ -901,6 +917,7 @@ pub async fn run_loop_with_updates(
                 }
                 Ok(())
             }
+            Err(_) if shared_lost => Ok(()),
             Err(e) => {
                 let retryable = !e.is_account_problem() && !e.is_permanent();
                 if reason.is_none() {

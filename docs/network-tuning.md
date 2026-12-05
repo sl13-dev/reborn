@@ -32,29 +32,39 @@ dedicar a Reborn**. Deja margen dentro del plan del proveedor si hay otros
 clientes o equipos que quedan fuera del grupo. `usage_percent` limita la
 parte que puede usar cada máquina individualmente.
 
-Genera un identificador aleatorio con `openssl rand -hex 16` y ejecuta
-`reborn coordinator shared-upload <identificador>` en cada worker de la misma
-cuenta. Usa el mismo identificador exacto. Reinicia los workers para que lean
+Genera un identificador aleatorio con `openssl rand -hex 16`. En cada worker
+de la cuenta, ejecuta `reborn coordinator shared-upload --stdin` y pega el
+mismo identificador. Reinicia los workers para que lean
 la configuración. El comando sin argumentos muestra si está activada y
-`--clear` la desactiva tras reiniciar. Cada máquina conserva su propio token
+`--clear` la desactiva tras reiniciar. Con el reparto activo, las subidas
+locales sin coordinador se rechazan. Cada máquina conserva su propio token
 de colaborador. El coordinador recibe el identificador aleatorio y los
 límites, nunca el host, el usuario ni la contraseña de NNTP.
 
 El coordinador distribuye el cupo a partes iguales entre los workers activos
 hasta el tope individual de cada uno y reparte la capacidad sobrante entre
-los demás. Si entra otro, la reducción se aplica entre trabajos. El
-coordinador reasigna conexiones después de que su dueño cierre el pool o
-caduque su reserva. Ante la pérdida de renovación, el worker cancela su
-transferencia antes del plazo del coordinador. La renovación mantiene la
-reserva durante un trabajo y permite conservar el pool caliente entre
-trabajos si el cupo sigue siendo el mismo. Un coordinador antiguo carece de
-este endpoint, por lo que un worker configurado para compartir esperará un
-cupo válido antes de pedir trabajo.
+los demás. Si entra otro, puede tener que esperar a que el trabajo actual
+termine antes de recibir todo su cupo. El coordinador reasigna conexiones
+después de que su dueño cierre el pool o caduque la reserva. Si pierde la
+reserva, el worker cierra los sockets activos y devuelve la asignación sin
+consumir un intento si su asignación sigue vigente en el coordinador.
+Después de un cierre inesperado, una sesión nueva puede esperar hasta 120 s
+antes de volver a obtener cupo. La renovación mantiene la reserva durante
+un trabajo y permite conservar el pool caliente entre trabajos si el cupo
+sigue siendo el mismo.
+
+El estado del worker muestra el motivo si el coordinador carece de soporte
+o si el límite total configurado difiere del de los otros miembros. En
+ambos casos, el worker espera una reserva válida antes de pedir trabajo.
+Un worker disponible puede bajar brevemente el objetivo de los demás al
+sondear una cola vacía. El cupo efectivo sólo cambia entre trabajos.
 
 La reserva sólo coordina los workers del mismo grupo. Da de alta todos los
 clientes de Reborn que vayan a compartir ese cupo antes de activarlo. Las
 conexiones que el proveedor aún cuente después de una desconexión dependen
-de su propio tiempo de expiración.
+de su propio tiempo de expiración. Si el proveedor ofrece varios nombres
+de servidor para la misma cuenta, usa credenciales de otra cuenta para el
+comprobador incluso cuando los nombres de servidor sean distintos.
 
 El reparto actual usa los cupos y la disponibilidad de los workers. La
 comparación con el reparto fijo y el ajuste por rendimiento medido están

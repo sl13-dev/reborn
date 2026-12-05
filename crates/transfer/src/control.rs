@@ -1,7 +1,7 @@
 //! Pause / resume / cancel for a running transfer, plus live progress.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -10,6 +10,7 @@ pub struct TransferControl {
     cancel: CancellationToken,
     paused_tx: Arc<watch::Sender<bool>>,
     paused_rx: watch::Receiver<bool>,
+    upload_lease: Option<(Arc<AtomicI64>, CancellationToken)>,
 }
 
 impl Default for TransferControl {
@@ -25,7 +26,16 @@ impl TransferControl {
             cancel: CancellationToken::new(),
             paused_tx: Arc::new(tx),
             paused_rx: rx,
+            upload_lease: None,
         }
+    }
+
+    /// Also stop on the lease's wall-clock deadline, including after suspend.
+    /// A renewal may advance this deadline while the transfer is running.
+    pub fn with_upload_lease(mut self, deadline: Arc<AtomicI64>, lost: CancellationToken) -> Self {
+        self.cancel = lost.child_token();
+        self.upload_lease = Some((deadline, lost));
+        self
     }
 
     /// Stops reading new data; posts already in flight finish. State is
@@ -50,6 +60,11 @@ impl TransferControl {
     }
 
     pub fn is_cancelled(&self) -> bool {
+        if let Some((deadline, lost)) = &self.upload_lease
+            && reborn_core::now_unix() >= deadline.load(Ordering::Acquire)
+        {
+            lost.cancel();
+        }
         self.cancel.is_cancelled()
     }
 
@@ -64,6 +79,7 @@ impl TransferControl {
             cancel: self.cancel.child_token(),
             paused_tx: Arc::clone(&self.paused_tx),
             paused_rx: self.paused_rx.clone(),
+            upload_lease: self.upload_lease.clone(),
         }
     }
 
@@ -125,5 +141,23 @@ impl Progress {
             post_retries: l(&self.post_retries),
             connections_open: l(&self.connections_open),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_deadline_cancels_the_lease_and_all_transfer_children() {
+        let lost = CancellationToken::new();
+        let deadline = Arc::new(AtomicI64::new(reborn_core::now_unix() + 60));
+        let control = TransferControl::new().with_upload_lease(deadline.clone(), lost.clone());
+        let child = control.child();
+        assert!(!child.is_cancelled());
+        deadline.store(reborn_core::now_unix(), Ordering::Release);
+        assert!(child.is_cancelled());
+        assert!(control.is_cancelled());
+        assert!(lost.is_cancelled());
     }
 }

@@ -446,7 +446,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 ## Rendimiento de subida compartida
 
-- **Implementado** en la rama del reparto de conexiones. Workers con la misma
+- **Implementado** el reparto de conexiones. Workers con la misma
   cuenta y un identificador común reciben cupos del coordinador. La reducción
   se aplica entre trabajos y exige drenar el pool antes de ceder conexiones.
   Una petición anterior no puede liberar una reserva más reciente de la misma
@@ -454,12 +454,15 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   y el siguiente intento comprueba el Message-ID con `STAT`.
 - **Simulado** con el coordinador local y `MockNntp`. El worker respetó su cupo,
   una liberación tardía conservó la reserva nueva y el reintento de un `POST`
-  interrumpido reutilizó el artículo que el servidor ya había aceptado.
-- **Medición real de referencia** en PC y Oracle, antes de activar el reparto
-  automático. El 2026-12-05 sobre las 19:05 CET, con los cupos estáticos de
+  interrumpido reutilizó el artículo que el servidor ya había aceptado. Una
+  renovación rechazada en mitad de la subida devolvió la asignación a la cola
+  sin consumir un intento.
+- **Medición real de referencia** del flujo existente en PC y Oracle. El
+  2026-12-05 sobre las 19:05 CET, con los cupos estáticos de
   26 y 14 conexiones, respectivamente, midieron 45,8 y 37,0 MB/s de subida
   en ventanas simultáneas de 54 y 58 s aproximadamente. RTT mediano NNTP de
-  50,6 ms en el PC y 28,9 ms en Oracle. Son medidas del flujo existente.
+  50,6 ms en el PC y 28,9 ms en Oracle. Las ventanas son más cortas que
+  las de la prueba comparativa descrita en la guía.
 - **Pendiente** comparar el rendimiento del reparto dinámico con la misma
   carga y validar la recuperación ante cortes en producción. La
   [guía de medición y ajuste TCP](network-tuning.md) describe la prueba.

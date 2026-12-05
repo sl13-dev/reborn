@@ -1,10 +1,15 @@
 //! Opt-in lease for a posting account shared by several workers.
 
-use crate::{coordinated::CoordinatorClient, runner::WorkerContext};
-use reborn_protocol::{SHARED_UPLOAD_LEASE_SECS, SharedUploadGrant, SharedUploadRequest};
+use crate::{
+    coordinated::{CoordError, CoordinatorClient},
+    runner::WorkerContext,
+};
+use reborn_protocol::{
+    SHARED_UPLOAD_LEASE_SECS, SharedUploadGrant, SharedUploadRequest, WorkerStatus,
+};
 use std::sync::{
     Arc,
-    atomic::{AtomicU16, Ordering},
+    atomic::{AtomicI64, AtomicU16, Ordering},
 };
 use std::time::Duration;
 use tokio::{task::JoinHandle, time::Instant};
@@ -16,10 +21,25 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 // teardown before the coordinator may reassign an expired grant.
 const VALID_FOR: Duration = Duration::from_secs(SHARED_UPLOAD_LEASE_SECS - 45);
 
+#[derive(Clone)]
+pub(crate) struct Grant {
+    pub connections: usize,
+    pub deadline: Arc<AtomicI64>,
+    pub lost: CancellationToken,
+}
+
+impl Grant {
+    pub fn is_lost(&self) -> bool {
+        if reborn_core::now_unix() >= self.deadline.load(Ordering::Acquire) {
+            self.lost.cancel();
+        }
+        self.lost.is_cancelled()
+    }
+}
+
 struct Active {
-    connections: u16,
+    grant: Grant,
     target: Arc<AtomicU16>,
-    lost: CancellationToken,
     renewal: JoinHandle<()>,
 }
 
@@ -39,7 +59,8 @@ impl Drop for Active {
 pub(crate) struct SharedUpload {
     request: SharedUploadRequest,
     active: Option<Active>,
-    unavailable_reported: bool,
+    registered: bool,
+    last_error: Option<String>,
 }
 
 impl SharedUpload {
@@ -52,12 +73,13 @@ impl SharedUpload {
                 session: reborn_core::ids::random_token()[..32].to_owned(),
                 generation: 0,
                 account_connections: profile.max_connections as u16,
-                local_connections: profile.connections() as u16,
+                local_connections: ctx.job_connections(profile) as u16,
                 resize: true,
                 released: true,
             },
             active: None,
-            unavailable_reported: false,
+            registered: false,
+            last_error: None,
         })
     }
 
@@ -65,82 +87,113 @@ impl SharedUpload {
         &mut self,
         ctx: &WorkerContext,
         client: &Arc<CoordinatorClient>,
-    ) -> Option<(usize, CancellationToken)> {
+    ) -> Option<Grant> {
         if let Some(active) = &self.active
-            && !active.lost.is_cancelled()
-            && active.target.load(Ordering::Relaxed) == active.connections
+            && !active.grant.is_lost()
+            && usize::from(active.target.load(Ordering::Relaxed)) == active.grant.connections
         {
-            return Some((usize::from(active.connections), active.lost.clone()));
+            return Some(active.grant.clone());
         }
         self.request.generation += 1;
         let mut req = self.request.clone();
         if let Some(active) = self.active.take() {
-            let lost = active.lost.clone();
-            req.released = active.lost.is_cancelled()
-                || active.target.load(Ordering::Relaxed) < active.connections;
+            let previous = active.grant.clone();
+            req.released = previous.is_lost()
+                || usize::from(active.target.load(Ordering::Relaxed)) < previous.connections;
             active.stop().await;
-            req.released |= lost.is_cancelled();
+            req.released |= previous.is_lost();
         }
         if req.released {
             ctx.nntp_pool.close_all().await;
         }
         let sent = Instant::now();
+        let wall = wall_deadline();
+        self.registered = true;
         let grant = match request(client, &req, RPC_TIMEOUT).await {
-            Some(grant) => grant,
-            None => {
+            Ok(grant) => grant,
+            Err(error) => {
                 ctx.nntp_pool.close_all().await;
-                if !self.unavailable_reported {
-                    tracing::warn!(
-                        "shared upload grant unavailable; waiting without claiming jobs"
-                    );
-                    self.unavailable_reported = true;
+                let detail = match error {
+                    CoordError::HttpStatus(404) => "Coordinator does not support shared uploads".into(),
+                    CoordError::HttpStatus(400) => "Shared upload configuration rejected. Check that the account limit matches the other workers".into(),
+                    CoordError::HttpStatus(409) => "Waiting for the previous shared upload session to release its grant".into(),
+                    error => format!("Shared upload grant unavailable: {error}"),
+                };
+                if self.last_error.as_ref() != Some(&detail) {
+                    tracing::warn!(%detail);
+                    ctx.status
+                        .record_error(crate::status::ErrorKind::Coordinator, &detail, true);
+                    self.last_error = Some(detail.clone());
+                    let _ = tokio::time::timeout(
+                        RPC_TIMEOUT,
+                        client.status(WorkerStatus::Paused, Some(detail)),
+                    )
+                    .await;
                 }
                 return None;
             }
         };
-        self.unavailable_reported = false;
-        let lost = CancellationToken::new();
+        if self.last_error.take().is_some() {
+            ctx.status.clear_error();
+            let _ = tokio::time::timeout(RPC_TIMEOUT, client.status(WorkerStatus::Available, None))
+                .await;
+        }
         let target = Arc::new(AtomicU16::new(grant.target));
         let connections = grant.connections;
+        let grant = Grant {
+            connections: usize::from(connections),
+            deadline: Arc::new(AtomicI64::new(wall)),
+            lost: CancellationToken::new(),
+        };
         req.resize = false;
         req.released = false;
         let client = client.clone();
-        let (renew_target, renew_lost) = (target.clone(), lost.clone());
+        let (renew_target, lease) = (target.clone(), grant.clone());
         let pool = ctx.nntp_pool.clone();
         let renewal = tokio::spawn(async move {
             let mut deadline = sent + VALID_FOR;
             loop {
-                tokio::time::sleep_until((Instant::now() + POLL).min(deadline)).await;
+                tokio::select! {
+                    _ = lease.lost.cancelled() => break,
+                    _ = tokio::time::sleep_until((Instant::now() + POLL).min(deadline)) => {}
+                }
                 let sent = Instant::now();
                 let remaining = deadline.saturating_duration_since(sent);
-                if remaining.is_zero() {
+                if remaining.is_zero() || lease.is_lost() {
                     break;
                 }
-                if let Some(grant) = request(&client, &req, RPC_TIMEOUT.min(remaining)).await {
-                    if grant.connections != connections {
+                let wall = wall_deadline();
+                match request(&client, &req, RPC_TIMEOUT.min(remaining)).await {
+                    Ok(grant) if grant.connections == connections && !lease.is_lost() => {
+                        renew_target.store(grant.target, Ordering::Relaxed);
+                        lease.deadline.store(wall, Ordering::Release);
+                        deadline = sent + VALID_FOR;
+                    }
+                    Ok(_)
+                    | Err(CoordError::Unauthorized | CoordError::HttpStatus(400 | 404 | 409)) => {
                         break;
                     }
-                    renew_target.store(grant.target, Ordering::Relaxed);
-                    deadline = sent + VALID_FOR;
+                    Err(_) => {}
                 }
             }
-            renew_lost.cancel();
+            lease.lost.cancel();
             pool.close_all().await;
         });
         self.active = Some(Active {
-            connections,
+            grant: grant.clone(),
             target,
-            lost: lost.clone(),
             renewal,
         });
-        Some((usize::from(connections), lost))
+        Some(grant)
     }
 
     pub(crate) async fn withdraw(&mut self, ctx: &WorkerContext, client: &CoordinatorClient) {
-        let Some(active) = self.active.take() else {
+        if !std::mem::take(&mut self.registered) {
             return;
-        };
-        active.stop().await;
+        }
+        if let Some(active) = self.active.take() {
+            active.stop().await;
+        }
         ctx.nntp_pool.close_all().await;
         self.request.generation += 1;
         let req = SharedUploadRequest {
@@ -151,22 +204,20 @@ impl SharedUpload {
     }
 }
 
+fn wall_deadline() -> i64 {
+    reborn_core::now_unix() + VALID_FOR.as_secs() as i64
+}
+
 async fn request(
     client: &CoordinatorClient,
     req: &SharedUploadRequest,
     timeout: Duration,
-) -> Option<SharedUploadGrant> {
-    match tokio::time::timeout(timeout, client.shared_upload(req)).await {
-        Ok(Ok(grant))
-            if grant.connections <= req.local_connections
-                && grant.target <= req.local_connections =>
-        {
-            Some(grant)
-        }
-        Ok(Err(e)) => {
-            tracing::debug!(error = %e, "shared upload grant unavailable");
-            None
-        }
-        _ => None,
+) -> Result<SharedUploadGrant, CoordError> {
+    let grant = tokio::time::timeout(timeout, client.shared_upload(req))
+        .await
+        .map_err(|_| CoordError::Http("shared upload request timed out".into()))??;
+    if grant.connections > req.local_connections || grant.target > req.local_connections {
+        return Err(CoordError::Http("invalid shared upload grant".into()));
     }
+    Ok(grant)
 }

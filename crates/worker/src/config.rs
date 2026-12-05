@@ -359,9 +359,13 @@ impl WorkerConfig {
             }
             if self.source != Some(SourceKind::Alldebrid)
                 || uploads.len() != 1
-                || self
-                    .checker_profiles()
-                    .any(|checker| checker.same_account(uploads[0]))
+                || self.checker_profiles().any(|checker| {
+                    checker
+                        .host
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(uploads[0].host.trim_end_matches('.'))
+                        && checker.username == uploads[0].username
+                })
             {
                 return inv("shared upload requires an AllDebrid source, one upload account and separate checker credentials".into());
             }
@@ -479,6 +483,31 @@ mod tests {
         p.max_connections = 10;
         p.usage_percent = 100;
         assert_eq!(p.connections(), 10);
+    }
+
+    #[test]
+    fn shared_upload_requires_an_alldebrid_source_and_a_separate_checker_account() {
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        c.shared_upload_group = Some("a".repeat(32));
+        assert!(c.validate().is_err());
+
+        c.source = Some(SourceKind::Alldebrid);
+        assert!(c.validate().is_ok());
+        let mut checker = profile();
+        checker.name = "checker".into();
+        checker.host = "NEWS.EXAMPLE.COM.".into();
+        checker.port = 119;
+        checker.tls = false;
+        checker.role = Some(UsenetRole::Checker);
+        c.usenet_profiles.push(checker);
+        assert!(c.validate().is_err());
+
+        c.usenet_profiles[1].username = Some("other".into());
+        assert!(c.validate().is_ok());
+        c.shared_upload_group = Some("invalid".into());
+        assert!(c.validate().is_err());
     }
 
     #[test]

@@ -1690,6 +1690,17 @@ async fn shared_upload(
     ))
 }
 
+async fn release_shared_upload_assignment(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+    Json(request): Json<proto::ReleaseAssignmentRequest>,
+) -> ApiResult<StatusCode> {
+    st.store
+        .run(move |s| s.release_shared_upload_assignment(&id, &request, now()))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router(state: Shared) -> Router {
     let worker = Router::new()
         .route("/status", post(worker_status))
@@ -1697,6 +1708,10 @@ pub fn router(state: Shared) -> Router {
         .route("/check-duplicate", post(check_duplicate))
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
+        .route(
+            "/shared-upload/release-assignment",
+            post(release_shared_upload_assignment),
+        )
         .route("/overview", get(network_overview))
         .route("/shared-upload", post(shared_upload))
         .route(

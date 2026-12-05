@@ -337,7 +337,7 @@ impl WorkerContext {
     /// Connections of `p` one job may open: the profile's share of the
     /// account, divided between the transfers that may run at once (they
     /// all use the same account).
-    fn job_connections(&self, p: &UsenetProfile) -> usize {
+    pub(crate) fn job_connections(&self, p: &UsenetProfile) -> usize {
         (p.connections() / self.config.limits.max_concurrent_jobs.max(1)).max(1)
     }
 

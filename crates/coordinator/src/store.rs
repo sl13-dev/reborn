@@ -2875,6 +2875,36 @@ impl Store {
         Ok(())
     }
 
+    pub fn release_shared_upload_assignment(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::ReleaseAssignmentRequest,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        tx.execute(
+            "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+            params![req.assignment_id, now],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = 'retrying', attempts = MAX(attempts - 1, 0),
+                 worker_id = NULL, updated_at = ?2 WHERE id = ?1",
+            params![job, now],
+        )?;
+        Self::event(
+            &tx,
+            now,
+            Some(&job),
+            Some(worker_id),
+            "released",
+            Some("shared upload grant lost"),
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Expires leases past their deadline and requeues their jobs (or fails
     /// them when out of attempts). Returns the number of expired leases.
     pub fn reap_expired(&self, now: i64) -> Result<usize, StoreError> {

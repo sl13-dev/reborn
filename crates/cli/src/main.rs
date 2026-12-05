@@ -194,6 +194,9 @@ enum CoordCmd {
     SharedUpload {
         /// Same random 32-character lowercase hexadecimal identifier on every worker.
         group: Option<String>,
+        /// Read the identifier from standard input so it stays out of command arguments.
+        #[arg(long, conflicts_with_all = ["group", "clear"])]
+        stdin: bool,
         /// Stop participating in the shared account group.
         #[arg(long, conflicts_with = "group")]
         clear: bool,
@@ -624,8 +627,22 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Cmd::Coordinator {
-            what: CoordCmd::SharedUpload { group, clear },
+            what:
+                CoordCmd::SharedUpload {
+                    group,
+                    stdin,
+                    clear,
+                },
         } => {
+            let group = if stdin {
+                let mut value = String::new();
+                std::io::stdin()
+                    .read_line(&mut value)
+                    .map_err(|error| error.to_string())?;
+                Some(value.trim().to_owned())
+            } else {
+                group
+            };
             if group.is_none() && !clear {
                 println!(
                     "Shared upload: {}",

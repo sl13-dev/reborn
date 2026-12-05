@@ -3,7 +3,7 @@ use reborn_core::{ByteSize, Secret};
 use reborn_providers::net_guard::NetPolicy;
 use reborn_testkit::alldebrid_mock::{AllDebridMock, MOCK_API_KEY, MockLink};
 use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
-use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig};
+use reborn_testkit::nntp_server::{Fault, MockNntp, MockNntpConfig};
 use reborn_testkit::synthetic;
 use reborn_worker::coordinated::{self, LoopTiming};
 use reborn_worker::runner::Overrides;
@@ -197,6 +197,92 @@ async fn shared_upload_enforces_granted_nntp_cap() {
             .connections,
         2
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_shared_upload_grant_releases_the_job_without_spending_an_attempt() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    nntp.push_faults([Some(Fault::DelayAcknowledgement(Duration::from_secs(60)))]);
+    let link = "https://hoster.example/lease.bin";
+    let size = 90_000;
+    ad.add_link(
+        link,
+        MockLink {
+            filename: "lease.bin".into(),
+            size,
+            download_urls: vec![origin.add("lease", FileSpec::new(size, 351))],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store.import_links(link, 0, api::now()).unwrap();
+    let id = c.store.list_jobs(None, None, 1, 0).unwrap().remove(0).id;
+    let (mut transfer, _dir) = worker(&c, &ad, &nntp, "transfer").await;
+    let (peer, _peer_dir) = worker(&c, &ad, &nntp, "peer").await;
+    let ctx = Arc::get_mut(&mut transfer).unwrap();
+    let group = "e".repeat(32);
+    ctx.config.shared_upload_group = Some(group.clone());
+    ctx.config.source = Some(config::SourceKind::Alldebrid);
+    ctx.config.limits.max_concurrent_jobs = 2;
+    ctx.config.validate().unwrap();
+    let client = Arc::new(coordinated::client_for(&transfer).unwrap());
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(coordinated::run_loop(
+        transfer,
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while nntp.article_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut request = reborn_protocol::SharedUploadRequest {
+        group,
+        session: "f".repeat(32),
+        generation: 1,
+        account_connections: 2,
+        local_connections: 2,
+        resize: true,
+        released: false,
+    };
+    let peer_id = peer.config.coordinator.worker_id.as_deref().unwrap();
+    let first = c
+        .store
+        .shared_upload(peer_id, &request, api::now())
+        .unwrap();
+    assert_eq!(
+        first.connections, 1,
+        "the worker reserved only its per-job cap"
+    );
+    request.generation += 1;
+    let later = api::now() + reborn_protocol::SHARED_UPLOAD_LEASE_SECS as i64;
+    let after_expiry = c.store.shared_upload(peer_id, &request, later).unwrap();
+    assert_eq!(after_expiry.connections, 2);
+
+    let job = tokio::time::timeout(Duration::from_secs(16), async {
+        loop {
+            let job = c.store.job(&id).unwrap();
+            if job.state == "retrying" {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a rejected renewal must cancel the POST without waiting for its reply");
+    assert_eq!(job.attempts, 0);
+    assert_eq!(nntp.article_count(), 1);
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

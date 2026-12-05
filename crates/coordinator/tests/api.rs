@@ -198,6 +198,33 @@ async fn full_worker_flow_over_http() {
         .unwrap();
     assert_eq!(r.status(), 401);
 
+    let shared_upload = |body: Value| {
+        c.post(format!("{}/api/v1/worker/shared-upload", s.base))
+            .bearer_auth(&token)
+            .json(&body)
+    };
+    let mut grant = json!({
+        "group": "a".repeat(32), "session": "b".repeat(32), "generation": 1,
+        "account_connections": 20, "local_connections": 20, "resize": true, "released": false
+    });
+    let r = c
+        .post(format!("{}/api/v1/worker/shared-upload", s.base))
+        .json(&grant)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = shared_upload(grant.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["connections"], 20);
+    assert_eq!(
+        shared_upload(grant.clone()).send().await.unwrap().status(),
+        409
+    );
+    grant["generation"] = json!(2);
+    grant["account_connections"] = json!(21);
+    assert_eq!(shared_upload(grant).send().await.unwrap().status(), 400);
+
     let claim: Value = c
         .post(format!("{}/api/v1/worker/claim", s.base))
         .bearer_auth(&token)
@@ -210,6 +237,31 @@ async fn full_worker_flow_over_http() {
         .unwrap();
     let a = &claim["assignment"];
     assert_eq!(a["link"], "https://hoster.example/a");
+    let release = c
+        .post(format!(
+            "{}/api/v1/worker/shared-upload/release-assignment",
+            s.base
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": a["lease_token"]}));
+    assert_eq!(
+        release.try_clone().unwrap().send().await.unwrap().status(),
+        204
+    );
+    assert_eq!(release.send().await.unwrap().status(), 409);
+    let retried = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(retried["assignment"]["job_id"], a["job_id"]);
+    assert_eq!(retried["assignment"]["attempt"], a["attempt"]);
+    let a = &retried["assignment"];
     let hb: Value = c
         .post(format!("{}/api/v1/worker/heartbeat", s.base))
         .bearer_auth(&token)
