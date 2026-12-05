@@ -2,10 +2,10 @@
 
 use crate::checkpoint::Par2SetState;
 use crate::control::{Progress, TransferControl};
-use crate::engine::{Engine, FileInput, FileOutcome, TransferError};
+use crate::engine::{Engine, FileInput, FileOutcome, TransferError, total_segments};
 use crate::naming::{MANIFEST_FORMAT, Manifest, ManifestFile};
 use reborn_nzb::{Nzb, NzbFile, NzbState};
-use reborn_par2::Par2Config;
+use reborn_par2::{Par2Config, Par2Volume};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -25,6 +25,20 @@ pub struct JobOutcome {
 /// The NZB is only marked complete when every segment of every file (and any
 /// generated PAR 2.0 volumes) has been confirmed by the server.
 pub async fn transfer_job(
+    engine: &Engine,
+    job_id: &str,
+    files: Vec<FileInput>,
+    control: &TransferControl,
+    progress: &[Arc<Progress>],
+) -> Result<JobOutcome, TransferError> {
+    let result = transfer_job_inner(engine, job_id, files, control, progress).await;
+    if !engine.has_shared_pool() {
+        engine.pool.close_all().await;
+    }
+    result
+}
+
+async fn transfer_job_inner(
     engine: &Engine,
     job_id: &str,
     files: Vec<FileInput>,
@@ -74,16 +88,15 @@ pub async fn transfer_job(
         if !volumes.is_empty() {
             // The planned PAR2 set was already recorded atomically with the
             // parent file's completion in `complete_file_with_par2`.
-            for vol in volumes {
-                if control.is_cancelled() {
-                    return Err(TransferError::Cancelled);
-                }
-                let vid = format!("{parent_id}:r{resets}:par2:{}", vol.file_name);
-                let nzb_file = engine
-                    .transfer_par2_volume(vid, job_id, vol, control, Arc::clone(&progress[i]))
-                    .await?;
-                par2_files.push(nzb_file);
-            }
+            let items: Vec<(String, Par2Volume)> = volumes
+                .into_iter()
+                .map(|vol| {
+                    let vid = format!("{parent_id}:r{resets}:par2:{}", vol.file_name);
+                    (vid, vol)
+                })
+                .collect();
+            let posted = post_par2_volumes(engine, job_id, items, control, &progress[i]).await?;
+            par2_files.extend(posted);
             let pid = parent_id.clone();
             engine
                 .store
@@ -157,21 +170,12 @@ pub async fn transfer_job(
                                         .into(),
                                 ));
                             }
-                            for (vol, vid) in regenerated.into_iter().zip(regen_ids) {
-                                if control.is_cancelled() {
-                                    return Err(TransferError::Cancelled);
-                                }
-                                let nzb_file = engine
-                                    .transfer_par2_volume(
-                                        vid,
-                                        job_id,
-                                        vol,
-                                        control,
-                                        Arc::clone(&progress[i]),
-                                    )
+                            let items: Vec<(String, Par2Volume)> =
+                                regen_ids.into_iter().zip(regenerated).collect();
+                            let posted =
+                                post_par2_volumes(engine, job_id, items, control, &progress[i])
                                     .await?;
-                                par2_files.push(nzb_file);
-                            }
+                            par2_files.extend(posted);
                             let pid = parent_id.clone();
                             engine
                                 .store
@@ -216,4 +220,65 @@ pub async fn transfer_job(
         par2_files,
         warnings,
     })
+}
+
+/// Posts PAR 2.0 volumes over the engine's warm NNTP pool, packing consecutive
+/// small volumes into concurrent batches whose total poster count never exceeds
+/// the account's connection budget.
+async fn post_par2_volumes(
+    engine: &Engine,
+    job_id: &str,
+    items: Vec<(String, Par2Volume)>,
+    control: &TransferControl,
+    upload_sink: &Arc<Progress>,
+) -> Result<Vec<NzbFile>, TransferError> {
+    let mut out = Vec::with_capacity(items.len());
+    let can_batch =
+        engine.accounts.len() == 1 && engine.cfg.split.is_none() && engine.cfg.nntp_connections > 1;
+    if !can_batch {
+        for (vid, vol) in items {
+            if control.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            let nzb_file = engine
+                .transfer_par2_volume(vid, job_id, vol, control, Arc::clone(upload_sink))
+                .await?;
+            out.push(nzb_file);
+        }
+        return Ok(out);
+    }
+
+    let max_conns = engine.cfg.nntp_connections;
+    let seg_size = engine.cfg.segment_size;
+    let mut iter = items.into_iter().peekable();
+    while iter.peek().is_some() {
+        if control.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let mut batch = Vec::new();
+        let mut used_conns = 0usize;
+        while let Some((_, vol)) = iter.peek() {
+            let need = (total_segments(vol.len(), seg_size) as usize)
+                .min(max_conns)
+                .max(1);
+            if !batch.is_empty() && used_conns + need > max_conns {
+                break;
+            }
+            used_conns += need;
+            batch.push(iter.next().unwrap());
+        }
+        if batch.len() == 1 {
+            let (vid, vol) = batch.pop().unwrap();
+            let nzb_file = engine
+                .transfer_par2_volume(vid, job_id, vol, control, Arc::clone(upload_sink))
+                .await?;
+            out.push(nzb_file);
+        } else {
+            let futs = batch.into_iter().map(|(vid, vol)| {
+                engine.transfer_par2_volume(vid, job_id, vol, control, Arc::clone(upload_sink))
+            });
+            out.extend(futures::future::try_join_all(futs).await?);
+        }
+    }
+    Ok(out)
 }

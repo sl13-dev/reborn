@@ -191,6 +191,11 @@ pub struct WorkerContext {
     pub replica: Arc<crate::replica::ReplicaRuntime>,
     /// Last error, coordinator contact, network figures (shared on reload).
     pub status: Arc<crate::status::RuntimeStatus>,
+    /// Persistent pool of authenticated NNTP posting connections shared across
+    /// files and consecutive jobs.
+    pub nntp_pool: Arc<reborn_transfer::NntpPool>,
+    /// Cached AllDebrid client (reuses HTTP/TLS keep-alive pool across jobs).
+    alldebrid_cache: std::sync::Mutex<Option<(String, Option<String>, AllDebridProvider)>>,
 }
 
 /// Live view of a running job (UI, coordinator heartbeats).
@@ -238,6 +243,7 @@ pub struct JobResult {
     pub job_id: String,
     pub nzb_path: PathBuf,
     pub manifest_path: PathBuf,
+    pub nzb_xml: String,
     pub outcome: JobOutcome,
 }
 
@@ -279,6 +285,8 @@ impl WorkerContext {
             overrides: Overrides::default(),
             replica: Arc::default(),
             status: Arc::default(),
+            nntp_pool: Arc::new(reborn_transfer::NntpPool::new()),
+            alldebrid_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -287,12 +295,22 @@ impl WorkerContext {
             .secrets
             .get(names::ALLDEBRID_API_KEY)?
             .ok_or_else(|| WorkerError::NotConfigured("AllDebrid API key".into()))?;
+        let key_fp = stable_id(&["alldebrid-key", key.expose()]);
+        let base_override = self.overrides.alldebrid_base_url.clone();
+        if let Some((fp, base, cached)) = self.alldebrid_cache.lock().unwrap().as_ref()
+            && *fp == key_fp
+            && *base == base_override
+        {
+            return Ok(cached.clone());
+        }
         let mut cfg = AllDebridConfig::new(key);
-        if let Some(b) = &self.overrides.alldebrid_base_url {
+        if let Some(b) = &base_override {
             cfg.base_url = b.clone();
         }
         cfg.policy = self.overrides.policy;
-        Ok(AllDebridProvider::new(cfg)?)
+        let provider = AllDebridProvider::new(cfg)?;
+        *self.alldebrid_cache.lock().unwrap() = Some((key_fp, base_override, provider.clone()));
+        Ok(provider)
     }
 
     pub fn profile(&self) -> Result<&UsenetProfile, WorkerError> {
@@ -417,7 +435,7 @@ impl WorkerContext {
     }
 
     fn engine(&self, plan: &AccountPlan, par2_allowed: bool) -> Result<Engine, WorkerError> {
-        let cfg = EngineConfig {
+        let mut cfg = EngineConfig {
             segment_size: plan.segment_size,
             buffer_budget: self.config.limits.buffer_budget.0,
             nntp_connections: plan.accounts.iter().map(|a| a.connections).sum(),
@@ -431,12 +449,21 @@ impl WorkerContext {
             },
             ..Default::default()
         };
+        // When using the default buffer budget, scale it automatically so high
+        // connection counts (>30) are never starved by the 64 MiB permit cap.
+        if cfg.buffer_budget == reborn_transfer::engine::DEFAULT_BUFFER_BUDGET {
+            let recommended = cfg.recommended_buffer_budget().min(256 * 1024 * 1024);
+            if recommended > cfg.buffer_budget {
+                cfg.buffer_budget = recommended;
+            }
+        }
         Ok(Engine::with_accounts(
             cfg,
             plan.accounts.clone(),
             self.store.clone(),
             Arc::clone(&self.limits),
-        )?)
+        )?
+        .with_pool(Arc::clone(&self.nntp_pool)))
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -915,6 +942,7 @@ impl WorkerContext {
             job_id,
             nzb_path,
             manifest_path,
+            nzb_xml: xml,
             outcome,
         })
     }

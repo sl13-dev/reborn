@@ -557,6 +557,7 @@ pub fn flatten_tree(nodes: &[FileNode]) -> Vec<(Vec<String>, String, Option<u64>
     out
 }
 
+#[derive(Clone)]
 pub struct AllDebridProvider {
     client: std::sync::Arc<AllDebridClient>,
 }

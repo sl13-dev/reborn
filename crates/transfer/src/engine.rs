@@ -26,6 +26,7 @@ use crate::checkpoint::{
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
 use crate::naming;
+use crate::pool::NntpPool;
 use crate::split::{ConnectionSplit, LimitPermit};
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
@@ -37,10 +38,10 @@ use reborn_nzb::{NzbFile, Segment};
 use reborn_obfuscate::{MkvSanitizer, ObfuscationConfig};
 use reborn_par2::{Par2Config, Par2Plan, Par2Volume, StreamingPar2};
 use reborn_providers::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -94,6 +95,14 @@ impl EngineConfig {
     fn segment_cost_kib(&self) -> u32 {
         let seg = self.segment_size as usize;
         (((seg + reborn_yenc::encoded_len_bound(seg, self.line_len)) / 1024) + 1) as u32
+    }
+
+    /// Minimum `buffer_budget` (bytes) required so all `nntp_connections`
+    /// posters plus a modest read-ahead cushion can stay fed simultaneously.
+    pub fn recommended_buffer_budget(&self) -> u64 {
+        let per_seg = self.segment_cost_kib() as u64 * 1024;
+        let in_flight = (self.nntp_connections as u64).saturating_add(8);
+        per_seg.saturating_mul(in_flight)
     }
 
     pub fn validate(&self) -> Result<(), TransferError> {
@@ -214,6 +223,10 @@ pub struct Engine {
     pub accounts: Vec<PostAccount>,
     pub store: CheckpointStore,
     pub limits: Arc<Limits>,
+    /// Persistent pool of authenticated NNTP connections reused across files
+    /// (including PAR2 volumes) and across jobs when shared by the caller.
+    pub pool: Arc<NntpPool>,
+    shared_pool: bool,
 }
 
 /// How a file is posted: a data file from a source, or an in-memory PAR2
@@ -271,6 +284,9 @@ enum Event {
     Confirmed {
         idx: u64,
         len: u64,
+        /// Encoded article size to persist in `segments` (`None` when the
+        /// segment was already confirmed in SQLite from an earlier run).
+        article_bytes: Option<u64>,
         snapshot: (Sha256State, u32),
         posted: bool,
     },
@@ -281,7 +297,10 @@ struct Ctx {
     cfg: EngineConfig,
     /// Upload accounts; poster `i` uses `accounts[poster_accounts[i]]`.
     accounts: Vec<NntpConfig>,
+    /// Max pooled idle connections allowed per upload account.
+    account_limits: Vec<usize>,
     poster_accounts: Vec<usize>,
+    pool: Arc<NntpPool>,
     store: CheckpointStore,
     limits: Arc<Limits>,
     control: TransferControl,
@@ -389,7 +408,22 @@ impl Engine {
             accounts,
             store,
             limits,
+            pool: Arc::new(NntpPool::new()),
+            shared_pool: false,
         })
+    }
+
+    /// Reuses an externally managed [`NntpPool`] so connections stay warm
+    /// across jobs in a long-running worker.
+    pub fn with_pool(mut self, pool: Arc<NntpPool>) -> Self {
+        self.pool = pool;
+        self.shared_pool = true;
+        self
+    }
+
+    /// `true` when the caller attached a persistent pool shared across jobs.
+    pub fn has_shared_pool(&self) -> bool {
+        self.shared_pool
     }
 
     /// Transfers (or resumes) one file. Idempotent: a completed file returns
@@ -848,7 +882,9 @@ impl Engine {
         let ctx = Arc::new(Ctx {
             cfg,
             accounts: self.accounts.iter().map(|a| a.nntp.clone()).collect(),
+            account_limits: self.accounts.iter().map(|a| a.connections).collect(),
             poster_accounts: poster_accounts(&self.accounts),
+            pool: Arc::clone(&self.pool),
             store: self.store.clone(),
             limits: Arc::clone(&self.limits),
             control: control.clone(),
@@ -925,22 +961,26 @@ impl Engine {
                 r
             })
         };
+        if ctx.cfg.split.is_some() {
+            // Ensure idle pooled connections never compete with an adaptive
+            // NZB download/upload split sharing the same account.
+            for a in &self.accounts {
+                self.pool.close_account(&a.nntp).await;
+            }
+        }
+
         let poster_count = ctx.cfg.nntp_connections.min(total as usize).max(1);
         let posters: Vec<_> = (0..poster_count)
             .map(|i| {
                 let ctx = Arc::clone(&ctx);
                 let rx = Arc::clone(&job_rx);
                 let ev_tx = ev_tx.clone();
-                // Staggered start: dozens of simultaneous TLS handshakes and
-                // logins look like a flood to some providers.
+                // Staggered start applies only when opening cold connections;
+                // warm connections from `ctx.pool` start immediately.
                 let stagger = POSTER_STAGGER * i as u32;
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = tokio::time::sleep(stagger) => {}
-                        _ = ctx.stop.cancelled() => return,
-                    }
                     let account = ctx.poster_accounts.get(i).copied().unwrap_or(0);
-                    if let Err(e) = post_loop(&ctx, account, rx, ev_tx.clone()).await {
+                    if let Err(e) = post_loop(&ctx, account, stagger, rx, ev_tx.clone()).await {
                         let _ = ev_tx.send(Event::Fatal(e));
                         ctx.stop.cancel();
                     }
@@ -975,55 +1015,126 @@ impl Engine {
                 .collect(),
         );
 
-        // Collector: advance the contiguous checkpoint.
+        // Collector: batch segment confirmations and advance the contiguous
+        // checkpoint off the NNTP posting hot path.
+        const CONFIRM_BATCH_MAX: usize = 32;
+        const CONFIRM_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
         let mut contiguous = rec.confirmed_contiguous;
         let mut pending: BTreeMap<u64, (Sha256State, u32)> = BTreeMap::new();
+        let mut pending_confirms: Vec<(u64, u64)> = Vec::with_capacity(CONFIRM_BATCH_MAX);
+        let mut pending_checkpoint: Option<(u64, Sha256State, u32)> = None;
+        let mut last_flush = Instant::now();
         let mut first_error: Option<TransferError> = None;
         let mut posted = 0u64;
-        while let Some(ev) = ev_rx.recv().await {
+
+        let handle_event = |ev: Event,
+                            posted: &mut u64,
+                            contiguous: &mut u64,
+                            pending: &mut BTreeMap<u64, (Sha256State, u32)>,
+                            pending_confirms: &mut Vec<(u64, u64)>,
+                            pending_checkpoint: &mut Option<(u64, Sha256State, u32)>,
+                            first_error: &mut Option<TransferError>| {
             match ev {
                 Event::Confirmed {
                     idx,
                     len,
+                    article_bytes,
                     snapshot,
                     posted: p,
                 } => {
                     if p {
-                        posted += 1;
+                        *posted += 1;
                     } else {
                         progress.segments_skipped.fetch_add(1, Ordering::Relaxed);
                     }
+                    if let Some(bytes) = article_bytes {
+                        pending_confirms.push((idx, bytes));
+                    }
                     progress.segments_confirmed.fetch_add(1, Ordering::Relaxed);
                     progress.bytes_confirmed.fetch_add(len, Ordering::Relaxed);
-                    if idx >= contiguous {
+                    if idx >= *contiguous {
                         pending.insert(idx, snapshot);
                     }
                     let mut last = None;
-                    while let Some(s) = pending.remove(&contiguous) {
-                        contiguous += 1;
+                    while let Some(s) = pending.remove(contiguous) {
+                        *contiguous += 1;
                         last = Some(s);
                     }
                     if let Some((sha, crc)) = last {
-                        let id = ctx.file_id.clone();
-                        let c = contiguous;
-                        if let Err(e) = self
-                            .store
-                            .run(move |s| s.advance_checkpoint(&id, c, &sha, crc))
-                            .await
-                        {
-                            // Stop every task and keep draining until they
-                            // have finished: never return while posts run.
-                            ctx.stop.cancel();
-                            if first_error.is_none() {
-                                first_error = Some(e.into());
-                            }
-                        }
+                        *pending_checkpoint = Some((*contiguous, sha, crc));
                     }
                 }
                 Event::Fatal(e) => {
                     if first_error.is_none() {
-                        first_error = Some(e);
+                        *first_error = Some(e);
                     }
+                }
+            }
+        };
+
+        while let Some(ev) = ev_rx.recv().await {
+            handle_event(
+                ev,
+                &mut posted,
+                &mut contiguous,
+                &mut pending,
+                &mut pending_confirms,
+                &mut pending_checkpoint,
+                &mut first_error,
+            );
+            // Coalesce any other already-queued confirmations into this batch.
+            while pending_confirms.len() < CONFIRM_BATCH_MAX {
+                match ev_rx.try_recv() {
+                    Ok(ev2) => handle_event(
+                        ev2,
+                        &mut posted,
+                        &mut contiguous,
+                        &mut pending,
+                        &mut pending_confirms,
+                        &mut pending_checkpoint,
+                        &mut first_error,
+                    ),
+                    Err(_) => break,
+                }
+            }
+            if (!pending_confirms.is_empty() || pending_checkpoint.is_some())
+                && (pending_confirms.len() >= CONFIRM_BATCH_MAX
+                    || last_flush.elapsed() >= CONFIRM_FLUSH_INTERVAL)
+            {
+                let id = ctx.file_id.clone();
+                let batch = std::mem::take(&mut pending_confirms);
+                let cp = pending_checkpoint.take();
+                if let Err(e) = self
+                    .store
+                    .run(move |s| {
+                        let cp_ref = cp.as_ref().map(|(c, sha, crc)| (*c, sha, *crc));
+                        s.confirm_and_advance_batch(&id, &batch, cp_ref)
+                    })
+                    .await
+                {
+                    ctx.stop.cancel();
+                    if first_error.is_none() {
+                        first_error = Some(e.into());
+                    }
+                }
+                last_flush = Instant::now();
+            }
+        }
+        if !pending_confirms.is_empty() || pending_checkpoint.is_some() {
+            let id = ctx.file_id.clone();
+            let batch = std::mem::take(&mut pending_confirms);
+            let cp = pending_checkpoint.take();
+            if let Err(e) = self
+                .store
+                .run(move |s| {
+                    let cp_ref = cp.as_ref().map(|(c, sha, crc)| (*c, sha, *crc));
+                    s.confirm_and_advance_batch(&id, &batch, cp_ref)
+                })
+                .await
+            {
+                ctx.stop.cancel();
+                if first_error.is_none() {
+                    first_error = Some(e.into());
                 }
             }
         }
@@ -1352,6 +1463,18 @@ async fn read_loop(
         (None, None, false, false)
     };
 
+    // Load any previously planned/confirmed segments once up front so fresh
+    // files make zero per-segment SQLite SELECT round-trips.
+    let existing_segments: HashMap<u64, SegmentRecord> = {
+        let id = ctx.file_id.clone();
+        ctx.store
+            .run(move |s| s.segments(&id))
+            .await?
+            .into_iter()
+            .map(|seg| (seg.idx, seg))
+            .collect()
+    };
+
     for idx in start_idx..ctx.total {
         wait_unpaused(ctx).await;
         if ctx.stop.is_cancelled() {
@@ -1487,10 +1610,7 @@ async fn read_loop(
             }
         }
         let snapshot = (sha.snapshot(), crc.clone().finalize());
-        let existing = {
-            let id = ctx.file_id.clone();
-            ctx.store.run(move |s| s.segment(&id, idx)).await?
-        };
+        let existing = existing_segments.get(&idx).cloned();
         if idx < k {
             // Already part of the confirmed prefix: verification only.
             match existing {
@@ -1514,6 +1634,7 @@ async fn read_loop(
                 let _ = ev_tx.send(Event::Confirmed {
                     idx,
                     len: len as u64,
+                    article_bytes: None,
                     snapshot,
                     posted: false,
                 });
@@ -1743,10 +1864,13 @@ const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
 async fn post_loop(
     ctx: &Ctx,
     account: usize,
+    cold_stagger: Duration,
     jobs: Arc<AsyncMutex<mpsc::Receiver<SegJob>>>,
     ev_tx: mpsc::UnboundedSender<Event>,
 ) -> Result<(), TransferError> {
     let mut conn: Option<(NntpConnection, OpenConn)> = None;
+    let mut reused = false;
+    let mut staggered = false;
     let result = async {
         loop {
             // With a connection split, only `split.upload` posters may hold a
@@ -1759,6 +1883,7 @@ async fn post_loop(
                         if let Some((c, _)) = conn.take() {
                             c.quit().await;
                         }
+                        reused = false;
                         tokio::select! {
                             slot = split.upload.acquire() => slot,
                             _ = ctx.stop.cancelled() => return Ok(()),
@@ -1782,12 +1907,28 @@ async fn post_loop(
             let size = article.size();
             let mut attempt = 0u32;
             let mut check_first = job.needs_stat;
+            let mut retried_stale = false;
             loop {
                 // Never start a new POST once stopped (cancel / lease lost).
                 if ctx.stop.is_cancelled() {
                     return Ok(());
                 }
+                if conn.is_none()
+                    && ctx.cfg.split.is_none()
+                    && let Some(c) = ctx.pool.take(&ctx.accounts[account])
+                {
+                    conn = Some((c, OpenConn::new(&ctx.progress, None)));
+                    reused = true;
+                    staggered = true;
+                }
                 if conn.is_none() {
+                    if !staggered && !cold_stagger.is_zero() {
+                        staggered = true;
+                        tokio::select! {
+                            _ = tokio::time::sleep(cold_stagger) => {}
+                            _ = ctx.stop.cancelled() => return Ok(()),
+                        }
+                    }
                     // Never open more connections than the account allows,
                     // not even while connections move between both sides.
                     let token = match &ctx.cfg.split {
@@ -1798,7 +1939,10 @@ async fn post_loop(
                         }),
                     };
                     match NntpConnection::connect(&ctx.accounts[account]).await {
-                        Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress, token))),
+                        Ok(c) => {
+                            conn = Some((c, OpenConn::new(&ctx.progress, token)));
+                            reused = false;
+                        }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e)
                             if e.is_connection_limit()
@@ -1829,11 +1973,26 @@ async fn post_loop(
                 let c = &mut conn.as_mut().expect("connected").0;
                 if check_first {
                     match c.stat(&job.message_id).await {
-                        Ok(true) => break,
-                        Ok(false) => check_first = false,
+                        Ok(true) => {
+                            reused = false;
+                            break;
+                        }
+                        Ok(false) => {
+                            reused = false;
+                            check_first = false;
+                        }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
+                        Err(_) if reused && !retried_stale => {
+                            // Server closed an idle pooled socket: reconnect
+                            // transparently without burning an attempt.
+                            conn = None;
+                            reused = false;
+                            retried_stale = true;
+                            continue;
+                        }
                         Err(e) => {
                             conn = None;
+                            reused = false;
                             attempt += 1;
                             if attempt >= ctx.cfg.max_post_attempts {
                                 return Err(e.into());
@@ -1851,8 +2010,12 @@ async fn post_loop(
                     return Ok(());
                 }
                 match c.post(&article).await {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        reused = false;
+                        break;
+                    }
                     Err(e) if is_duplicate_rejection(&e) => {
+                        reused = false;
                         // Looks like "Message-ID already exists": confirm with
                         // STAT before counting the segment as published.
                         check_first = true;
@@ -1865,6 +2028,7 @@ async fn post_loop(
                         ctx.backoff(attempt).await;
                     }
                     Err(NntpError::AmbiguousPost) => {
+                        reused = false;
                         tracing::warn!(
                             segment = job.idx + 1,
                             "post outcome unknown; will reconcile with STAT"
@@ -1879,7 +2043,20 @@ async fn post_loop(
                         ctx.backoff(attempt).await;
                     }
                     Err(e) if e.is_account_problem() => return Err(e.into()),
+                    Err(e) if reused && !retried_stale && e.is_transient() => {
+                        // Pooled socket was closed by the server before `POST`
+                        // was accepted (not ambiguous): reconnect cleanly once.
+                        tracing::debug!(
+                            segment = job.idx + 1,
+                            error = %e,
+                            "stale pooled NNTP connection; reconnecting"
+                        );
+                        conn = None;
+                        reused = false;
+                        retried_stale = true;
+                    }
                     Err(e) if e.is_transient() => {
+                        reused = false;
                         tracing::warn!(segment = job.idx + 1, error = %e, "post failed, retrying");
                         conn = None;
                         attempt += 1;
@@ -1901,14 +2078,10 @@ async fn post_loop(
             if let Some(sink) = &ctx.upload_sink {
                 sink.bytes_uploaded.fetch_add(size, Ordering::Relaxed);
             }
-            let id = ctx.file_id.clone();
-            let idx = job.idx;
-            ctx.store
-                .run(move |s| s.confirm_segment(&id, idx, size))
-                .await?;
             let _ = ev_tx.send(Event::Confirmed {
-                idx,
+                idx: job.idx,
                 len: job.data.len() as u64,
+                article_bytes: Some(size),
                 snapshot: job.snapshot.clone(),
                 posted: true,
             });
@@ -1917,7 +2090,14 @@ async fn post_loop(
     }
     .await;
     if let Some((c, _open)) = conn {
-        c.quit().await;
+        if result.is_ok() && !ctx.stop.is_cancelled() && ctx.cfg.split.is_none() {
+            let max_idle = ctx.account_limits.get(account).copied().unwrap_or(1);
+            if let Some(overflow) = ctx.pool.put(&ctx.accounts[account], c, max_idle) {
+                overflow.quit().await;
+            }
+        } else {
+            c.quit().await;
+        }
     }
     result
 }

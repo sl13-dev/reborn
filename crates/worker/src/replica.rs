@@ -192,9 +192,16 @@ async fn run_task(
         .ok()?;
     // The local budget is shorter than the lease and independent of clock
     // skew. Tokio drops every STAT and BODY socket when it cancels this future.
-    let check = reborn_nntp::replica::check(&cfg, segments, account.profile.connections());
+    let is_shared = shared(ctx, account.profile);
+    let max_conns = account.profile.connections();
     ctx.replica
-        .use_account(shared(ctx, account.profile), false, async {
+        .use_account(is_shared, false, async {
+            if is_shared {
+                // Release any warm upload sockets pooled for this same account
+                // before opening checker connections.
+                ctx.nntp_pool.close_account(&cfg).await;
+            }
+            let check = reborn_nntp::replica::check(&cfg, segments, max_conns);
             tokio::time::timeout(CHECK_TIMEOUT, check).await.ok()?.ok()
         })
         .await

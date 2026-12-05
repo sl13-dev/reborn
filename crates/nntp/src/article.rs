@@ -89,26 +89,44 @@ impl Article {
         (self.header_block.len() + self.body.len()) as u64
     }
 
+    /// Encodes headers + dot-stuffed body + terminating `.\r\n` directly into `out`.
+    pub fn encode_dot_stuffed_into(&self, out: &mut Vec<u8>) {
+        out.reserve(self.header_block.len() + self.body.len() + 64);
+        out.extend_from_slice(&self.header_block);
+        let body = &self.body;
+        if !body.is_empty() {
+            let mut start = 0usize;
+            if body[0] == b'.' {
+                out.push(b'.');
+            }
+            // Only lines beginning with '.' need an extra leading '.'; copy all
+            // intervening lines in contiguous spans.
+            let mut i = 0usize;
+            while i + 1 < body.len() {
+                let Some(rel) = body[i..body.len() - 1].iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let nl = i + rel;
+                if body[nl + 1] == b'.' {
+                    out.extend_from_slice(&body[start..=nl]);
+                    out.push(b'.');
+                    start = nl + 1;
+                }
+                i = nl + 1;
+            }
+            out.extend_from_slice(&body[start..]);
+            if !body.ends_with(b"\r\n") {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out.extend_from_slice(b".\r\n");
+    }
+
     /// Writes headers + dot-stuffed body + terminating `.\r\n`.
     pub async fn write_dot_stuffed<W: AsyncWrite + Unpin>(&self, w: &mut W) -> std::io::Result<()> {
-        w.write_all(&self.header_block).await?;
-        let mut rest = &self.body[..];
-        while !rest.is_empty() {
-            let end = rest
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(rest.len(), |i| i + 1);
-            let line = &rest[..end];
-            if line.first() == Some(&b'.') {
-                w.write_all(b".").await?;
-            }
-            w.write_all(line).await?;
-            rest = &rest[end..];
-        }
-        if !self.body.is_empty() && !self.body.ends_with(b"\r\n") {
-            w.write_all(b"\r\n").await?;
-        }
-        w.write_all(b".\r\n").await
+        let mut buf = Vec::new();
+        self.encode_dot_stuffed_into(&mut buf);
+        w.write_all(&buf).await
     }
 }
 
@@ -164,5 +182,26 @@ mod tests {
         assert!(s.starts_with(
             "From: p <p@x>\r\nNewsgroups: alt.binaries.test\r\nSubject: s\r\nMessage-ID: <id@x>\r\n"
         ));
+    }
+
+    #[test]
+    fn dot_stuffing_edge_cases() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"", ".\r\n"),
+            (b".", "..\r\n.\r\n"),
+            (b".\r\n", "..\r\n.\r\n"),
+            (b"abc\n.def", "abc\n..def\r\n.\r\n"),
+            (b"abc\n\n.\r\n", "abc\n\n..\r\n.\r\n"),
+            (b"no-dots\r\nsecond\r\n", "no-dots\r\nsecond\r\n.\r\n"),
+            (b"no-crlf", "no-crlf\r\n.\r\n"),
+        ];
+        for (body, expected_tail) in cases {
+            let a = Article::new("p <p@x>", &groups(), "s", "id@x", body.to_vec()).unwrap();
+            let mut out = Vec::new();
+            a.encode_dot_stuffed_into(&mut out);
+            let s = String::from_utf8(out).unwrap();
+            let (_, encoded_body) = s.split_once("\r\n\r\n").unwrap();
+            assert_eq!(encoded_body, *expected_tail, "body={body:?}");
+        }
     }
 }

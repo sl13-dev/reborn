@@ -644,6 +644,7 @@ pub async fn run_loop_with_updates(
     let mut last_claim_woken: Option<String> = None;
     loop {
         if stop.is_cancelled() {
+            ctx.nntp_pool.close_all().await;
             let _ = client
                 .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
                 .await;
@@ -656,12 +657,14 @@ pub async fn run_loop_with_updates(
         {
             // A verified update is staged: park safely without claiming
             // another job so the updater restarts immediately.
+            ctx.nntp_pool.close_all().await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(Duration::from_secs(1), &stop).await;
             continue;
         }
         let avail = ctx.availability().await;
         if !avail.is_available() {
+            ctx.nntp_pool.close_all().await;
             let _ = client.status(status_of(&avail), None).await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(timing.idle_poll, &stop).await;
@@ -682,6 +685,7 @@ pub async fn run_loop_with_updates(
                 return Err(to_err(CoordError::Unauthorized));
             }
             Err(e) => {
+                ctx.nntp_pool.close_all().await;
                 tracing::warn!(error = %e, "coordinator unreachable");
                 ctx.status.coordinator_failed();
                 ctx.status.record_error(
@@ -718,6 +722,7 @@ pub async fn run_loop_with_updates(
         }
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
+            ctx.nntp_pool.close_all().await;
             let wait = Duration::from_secs(claim.retry_after_secs)
                 .clamp(timing.idle_poll, timing.max_idle_poll);
             let _parked = ParkGuard::enter(&updates.parked);
@@ -775,11 +780,7 @@ pub async fn run_loop_with_updates(
                 let req = proto::CompleteRequest {
                     assignment_id: a.assignment_id.clone(),
                     lease_token: a.lease_token.clone(),
-                    nzb_xml: r
-                        .outcome
-                        .nzb
-                        .to_xml()
-                        .map_err(|e| WorkerError::Other(e.to_string()))?,
+                    nzb_xml: r.nzb_xml.clone(),
                     files: r
                         .outcome
                         .files

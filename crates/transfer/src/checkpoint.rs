@@ -472,18 +472,38 @@ impl CheckpointStore {
         seg: &SegmentRecord,
     ) -> Result<SegmentRecord, StoreError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO segments (file_id, idx, message_id, offset, len, crc32, status, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', ?7) ON CONFLICT(file_id, idx) DO NOTHING",
-            params![file_id, seg.idx as i64, seg.message_id, seg.offset as i64, seg.len as i64, seg.crc32 as i64, now()],
-        )?;
-        conn.query_row(
+        let inserted = {
+            let mut st = conn.prepare_cached(
+                "INSERT INTO segments (file_id, idx, message_id, offset, len, crc32, status, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', ?7) ON CONFLICT(file_id, idx) DO NOTHING",
+            )?;
+            st.execute(params![
+                file_id,
+                seg.idx as i64,
+                seg.message_id,
+                seg.offset as i64,
+                seg.len as i64,
+                seg.crc32 as i64,
+                now()
+            ])?
+        };
+        if inserted == 1 {
+            return Ok(SegmentRecord {
+                idx: seg.idx,
+                message_id: seg.message_id.clone(),
+                offset: seg.offset,
+                len: seg.len,
+                crc32: seg.crc32,
+                article_bytes: None,
+                confirmed: false,
+            });
+        }
+        let mut st = conn.prepare_cached(
             "SELECT idx, message_id, offset, len, crc32, article_bytes, status FROM segments
              WHERE file_id = ?1 AND idx = ?2",
-            params![file_id, seg.idx as i64],
-            seg_from_row,
-        )
-        .map_err(Into::into)
+        )?;
+        st.query_row(params![file_id, seg.idx as i64], seg_from_row)
+            .map_err(Into::into)
     }
 
     pub fn confirm_segment(
@@ -492,16 +512,62 @@ impl CheckpointStore {
         idx: u64,
         article_bytes: u64,
     ) -> Result<(), StoreError> {
-        let n = self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn.prepare_cached(
             "UPDATE segments SET status = 'confirmed', article_bytes = ?3, updated_at = ?4
              WHERE file_id = ?1 AND idx = ?2",
-            params![file_id, idx as i64, article_bytes as i64, now()],
         )?;
+        let n = st.execute(params![file_id, idx as i64, article_bytes as i64, now()])?;
         if n != 1 {
             return Err(StoreError::Corrupt(format!(
                 "confirming unknown segment {idx}"
             )));
         }
+        Ok(())
+    }
+
+    /// Atomically confirms a batch of posted segments and optionally advances
+    /// the contiguous checkpoint in a single SQLite transaction.
+    pub fn confirm_and_advance_batch(
+        &self,
+        file_id: &str,
+        confirmed: &[(u64, u64)],
+        checkpoint: Option<(u64, &Sha256State, u32)>,
+    ) -> Result<(), StoreError> {
+        if confirmed.is_empty() && checkpoint.is_none() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let t = now();
+        if !confirmed.is_empty() {
+            let mut st = tx.prepare_cached(
+                "UPDATE segments SET status = 'confirmed', article_bytes = ?3, updated_at = ?4
+                 WHERE file_id = ?1 AND idx = ?2",
+            )?;
+            for &(idx, article_bytes) in confirmed {
+                let n = st.execute(params![file_id, idx as i64, article_bytes as i64, t])?;
+                if n != 1 {
+                    return Err(StoreError::Corrupt(format!(
+                        "confirming unknown segment {idx}"
+                    )));
+                }
+            }
+        }
+        if let Some((contiguous, sha, crc)) = checkpoint {
+            let mut st = tx.prepare_cached(
+                "UPDATE files SET confirmed_contiguous = ?2, sha_state = ?3, crc_state = ?4, updated_at = ?5
+                 WHERE file_id = ?1 AND confirmed_contiguous <= ?2",
+            )?;
+            st.execute(params![
+                file_id,
+                contiguous as i64,
+                serde_json::to_string(sha).unwrap(),
+                crc as i64,
+                t,
+            ])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -514,11 +580,18 @@ impl CheckpointStore {
         sha: &Sha256State,
         crc: u32,
     ) -> Result<(), StoreError> {
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn.prepare_cached(
             "UPDATE files SET confirmed_contiguous = ?2, sha_state = ?3, crc_state = ?4, updated_at = ?5
              WHERE file_id = ?1 AND confirmed_contiguous <= ?2",
-            params![file_id, contiguous as i64, serde_json::to_string(sha).unwrap(), crc as i64, now()],
         )?;
+        st.execute(params![
+            file_id,
+            contiguous as i64,
+            serde_json::to_string(sha).unwrap(),
+            crc as i64,
+            now()
+        ])?;
         Ok(())
     }
 

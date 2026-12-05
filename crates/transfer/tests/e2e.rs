@@ -1348,3 +1348,95 @@ async fn par2_interrupted_during_volume_upload_and_before_commit_recovers_cleanl
         Par2SetState::Complete
     );
 }
+
+#[tokio::test]
+async fn persistent_pool_reuses_connections_across_par2_and_jobs() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig {
+        max_connections: 6,
+        ..Default::default()
+    })
+    .await;
+    let size = SEG * 20;
+    origin.add("ep1.mkv", FileSpec::new(size, 11));
+    origin.add("ep2.mkv", FileSpec::new(size, 22));
+
+    let pool = Arc::new(NntpPool::new());
+    let cfg = EngineConfig {
+        segment_size: SEG,
+        nntp_connections: 6,
+        newsgroups: vec!["alt.binaries.test".into()],
+        par2: Par2Config {
+            redundancy_percent: 10,
+            max_ram_bytes: 16 * 1024 * 1024,
+        },
+        ..Default::default()
+    };
+
+    let make_engine = || {
+        Engine::new(
+            cfg.clone(),
+            nntp_cfg(&m),
+            CheckpointStore::open_in_memory().unwrap(),
+            Arc::new(Limits::unlimited()),
+        )
+        .unwrap()
+        .with_pool(Arc::clone(&pool))
+    };
+
+    let e1 = make_engine();
+    let out1 = transfer_job(
+        &e1,
+        "job-pool-1",
+        vec![input(&origin, "ep1.mkv", size, "f-pool-1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(!out1.par2_files.is_empty());
+    assert!(pool.idle_count(&nntp_cfg(&m)) > 0);
+
+    let e2 = make_engine();
+    let out2 = transfer_job(
+        &e2,
+        "job-pool-2",
+        vec![input(&origin, "ep2.mkv", size, "f-pool-2")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(!out2.par2_files.is_empty());
+
+    // Across 2 jobs × (1 main file + multiple PAR2 volumes), the server must
+    // never have seen more than 6 total connections opened or active at once.
+    let total_opened = m.state.connections_total.load(Ordering::SeqCst);
+    let max_concurrent = m.state.max_concurrent_connections.load(Ordering::SeqCst);
+    assert!(
+        total_opened <= 6,
+        "expected <= 6 total connections across 2 jobs + PAR2, got {total_opened}"
+    );
+    assert!(
+        max_concurrent <= 6,
+        "expected <= 6 concurrent connections, got {max_concurrent}"
+    );
+
+    pool.close_all().await;
+    assert_eq!(pool.idle_count(&nntp_cfg(&m)), 0);
+}
+
+#[test]
+fn recommended_buffer_budget_scales_with_connections() {
+    let low = EngineConfig {
+        nntp_connections: 8,
+        ..Default::default()
+    };
+    assert!(low.recommended_buffer_budget() <= reborn_transfer::engine::DEFAULT_BUFFER_BUDGET);
+
+    let high = EngineConfig {
+        nntp_connections: 40,
+        ..Default::default()
+    };
+    assert!(high.recommended_buffer_budget() > reborn_transfer::engine::DEFAULT_BUFFER_BUDGET);
+}
