@@ -218,26 +218,61 @@ en el host, basta con el bind predeterminado. Consulta la
 
 ## Binarios para una versión (release)
 
-- **Linux y Windows**: workflow *Build artifacts* (`.github/workflows/build.yml`),
-  al empujar una etiqueta `v*` o a mano. Genera artefactos, no publica nada.
-- **macOS**: en local, con `scripts/build-macos.sh` en un Mac (los runners de
-  macOS de GitHub tardan mucho en asignarse). Compila Apple Silicon e Intel
-  (cruzado) y deja en `dist/release-<versión>/`:
-  `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`,
-  `reborn-desktop_<versión>_macos-{arm64,x64}.dmg` y `SHA256SUMS-macos.txt`.
-  `--skip-desktop` compila sólo CLI y coordinador.
+El workflow *Build artifacts* (`.github/workflows/build.yml`) compila de forma
+reproducible toda la matriz desde la misma revisión:
 
-Los artefactos de la CLI incluyen `reborn web`. Ambas rutas de compilación
-generan `apps/desktop/dist` antes de compilar el binario con la feature `web`.
+- **Linux (x64 y ARM64)**: CLI + coordinador (`reborn-cli_<versión>_linux-{x64,arm64}.tar.gz`)
+  y app de escritorio (`reborn-desktop_<versión>_linux-{x64,arm64}.{AppImage,deb}`).
+- **Windows (x64)**: CLI + coordinador (`reborn-cli_<versión>_windows-x64.zip`)
+  e instalador NSIS (`reborn-desktop_<versión>_windows-x64-setup.exe`).
+- **macOS (Apple Silicon e Intel cruzado)**: job en `macos-latest` que reutiliza
+  `scripts/build-macos.sh` y genera `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`
+  y `reborn-desktop_<versión>_macos-{arm64,x64}.dmg`. El mismo script sigue
+  disponible para compilación local en un Mac (`--skip-desktop` compila sólo CLI
+  y coordinador; `--out <dir>` cambia el directorio de salida).
 
-Las dos vías incluyen en la app de escritorio la `libmediainfo` 22.12 oficial
-de MediaArea (BSD-2) para el renombrador multimedia: `scripts/fetch-mediainfo.sh`
-la descarga comprobando su SHA-256 y `tauri build --config
-src-tauri/tauri.mediainfo.conf.json` la empaqueta en `mediainfo/` dentro de los
-recursos de la app, junto a su licencia. No se guarda en el repositorio.
+Todos los artefactos de la CLI incluyen `reborn web`: compilan `apps/admin/dist`
+y `apps/desktop/dist` antes de construir los binarios con `--features reborn-cli/web`.
+La app de escritorio incluye en todas las plataformas la `libmediainfo` 22.12
+oficial de MediaArea (BSD-2) para el renombrador multimedia:
+`scripts/fetch-mediainfo.sh` la descarga comprobando su SHA-256 y `tauri build
+--config src-tauri/tauri.mediainfo.conf.json` la empaqueta en `mediainfo/` junto
+a su licencia. No se guarda en el repositorio.
 
-Para publicar, renombra los artefactos de CI con el mismo esquema
-(`reborn-cli_<versión>_linux-x64.tar.gz`, `reborn-desktop_<versión>_windows-x64-setup.exe`…),
-sube todo a la release y une las sumas en un único `SHA256SUMS.txt`. Los
-binarios no están firmados (instrucciones para el usuario en las notas de la
-release).
+El job `release-manifest` ejecuta `scripts/assemble-release.py`, que:
+
+1. Verifica que `Cargo.toml`, `apps/desktop/src-tauri/Cargo.toml`,
+   `apps/desktop/src-tauri/tauri.conf.json` y el binario compilado (`reborn --version`)
+   coinciden en versión, y en ejecuciones con etiqueta `v*` exige que la etiqueta
+   coincida con esa versión.
+2. Exige la presencia de todos los destinos y formatos (sin saltar archivos
+   ausentes), restringe la selección de instaladores al producto `reborn` e
+   inspecciona los AppImage de Linux con `unsquashfs` (sin ejecutarlos) y los
+   `.deb` con `dpkg-deb` para confirmar que contienen `usr/bin/reborn-desktop` y
+   `libmediainfo.so.0` (y nunca herramientas auxiliares como `linuxdeploy`).
+3. Ensambla en el artefacto `release-bundle` los 23 archivos de la release: los
+   12 paquetes/instaladores versionados, los 9 binarios/instaladores usados por
+   el auto-updater (Linux x64/ARM64 CLI, coordinador y AppImage; Windows x64 CLI,
+   coordinador y NSIS — sin auto-updater de macOS, que se actualiza descargando
+   el DMG), `latest.json` y `SHA256SUMS.txt`.
+
+Una ejecución manual (`workflow_dispatch`) genera y valida el paquete completo
+`release-bundle` con la versión compilada sin publicar nada. Al empujar una
+etiqueta `v*`, el job `publish` crea o actualiza la GitHub Release únicamente si
+todos los jobs previos y las comprobaciones de integridad han pasado.
+
+### Firmas Ed25519 del auto-updater y firma de sistema
+
+- **Ed25519 (`latest.json`)**: el workflow admite los secretos de repositorio
+  `REBORN_UPDATE_PUBKEY` (clave pública hex de 32 bytes embebida en compilación)
+  y `REBORN_SIGNING_KEY` (clave privada PKCS#8 hex usada sólo en el paso de
+  ensamblado para firmar los 9 objetivos con `reborn update sign`; genera un par
+  con `reborn update keygen`). Si `REBORN_UPDATE_PUBKEY` está definida sin
+  `REBORN_SIGNING_KEY`, el ensamblado falla para evitar publicar un manifiesto
+  sin firma para binarios que la exigirían.
+- **Limitación sin claves configuradas**: mientras no se configuren ambos
+  secretos en GitHub Actions, `latest.json` incluye los hashes SHA-256 sin
+  campo `signature` (el auto-updater sigue verificando HTTPS y SHA-256 en
+  streaming, pero sin firma criptográfica Ed25519). Tampoco hay firma de código
+  del sistema operativo (Apple Developer / Authenticode), por lo que macOS y
+  Windows muestran avisos de editor no verificado.

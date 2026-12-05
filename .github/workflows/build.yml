@@ -1,7 +1,11 @@
-# Builds release binaries and checksums for Linux and Windows as workflow
-# artifacts. It does NOT publish GitHub Releases (manual, explicit step).
-# macOS is built locally with scripts/build-macos.sh (GitHub's macOS runners
-# queue for a long time); see docs/deployment.md.
+# Builds, verifies, and assembles complete release artifacts for Linux (x64,
+# ARM64), Windows (x64), and macOS (Apple Silicon, Intel cross-compiled).
+#
+# - Manual runs (workflow_dispatch) validate every target and upload the full
+#   23-file `release-bundle` artifact without publishing a GitHub Release.
+# - Tag pushes (v*) also verify that the tag matches the compiled version and
+#   publish the GitHub Release only after every platform and integrity check
+#   passes.
 name: Build artifacts
 
 on:
@@ -10,7 +14,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   cli:
@@ -42,6 +46,12 @@ jobs:
         env:
           REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
         run: |
+          set -euo pipefail
+          pubkey_trimmed="${REBORN_UPDATE_PUBKEY:-}"
+          pubkey_trimmed="${pubkey_trimmed//[[:space:]]/}"
+          if [ -z "$pubkey_trimmed" ]; then
+            unset REBORN_UPDATE_PUBKEY
+          fi
           for t in ${{ matrix.target }}; do
             rustup target add "$t"
             cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator --features reborn-cli/web
@@ -49,6 +59,7 @@ jobs:
       - name: Package with checksums
         shell: bash
         run: |
+          set -euo pipefail
           for t in ${{ matrix.target }}; do
             mkdir -p "dist/$t"
             for b in reborn reborn-coordinator; do
@@ -56,13 +67,14 @@ jobs:
               cp "$f" "dist/$t/"
             done
             # Written outside the folder so it does not list itself.
-            (cd "dist/$t" && (sha256sum * 2>/dev/null || shasum -a 256 *) > ../SHA256SUMS.tmp)
+            (cd "dist/$t" && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *) > ../SHA256SUMS.tmp)
             mv dist/SHA256SUMS.tmp "dist/$t/SHA256SUMS"
           done
       - uses: actions/upload-artifact@v4
         with:
           name: reborn-${{ matrix.target }}
           path: dist/${{ matrix.target }}/
+          if-no-files-found: error
 
   desktop:
     name: Desktop app (${{ matrix.platform }})
@@ -70,9 +82,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: ubuntu-22.04, args: "" }
-          - { platform: ubuntu-24.04-arm, args: "" }
-          - { platform: windows-latest, args: "" }
+          - { platform: ubuntu-22.04, stage_platform: linux-x64, args: "" }
+          - { platform: ubuntu-24.04-arm, stage_platform: linux-arm64, args: "" }
+          - { platform: windows-latest, stage_platform: windows-x64, args: "" }
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +92,7 @@ jobs:
         if: startsWith(matrix.platform, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev squashfs-tools
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -88,12 +100,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: rustup show
-      - if: matrix.target
-        run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
-          key: ${{ matrix.platform }}-${{ matrix.target }}
+          key: ${{ matrix.platform }}
       # libmediainfo 22.12 for the media renamer, bundled with the app
       # (pinned SHA-256; see scripts/fetch-mediainfo.sh).
       - name: Fetch libmediainfo
@@ -101,88 +111,115 @@ jobs:
         run: bash scripts/fetch-mediainfo.sh auto
       # Builds installers (NSIS, AppImage, DEB).
       - name: Build Tauri bundle
+        shell: bash
         env:
           REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
-        run: pnpm --filter @reborn/desktop tauri build --config src-tauri/tauri.mediainfo.conf.json ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          pubkey_trimmed="${REBORN_UPDATE_PUBKEY:-}"
+          pubkey_trimmed="${pubkey_trimmed//[[:space:]]/}"
+          if [ -z "$pubkey_trimmed" ]; then
+            unset REBORN_UPDATE_PUBKEY
+          fi
+          pnpm --filter @reborn/desktop tauri build --config src-tauri/tauri.mediainfo.conf.json ${{ matrix.args }}
+      - name: Verify and stage installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/assemble-release.py stage-desktop \
+            --bundle-dir apps/desktop/src-tauri/target/release/bundle \
+            --platform "${{ matrix.stage_platform }}" \
+            --output-dir dist/desktop
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}
-          path: apps/desktop/src-tauri/target/**/release/bundle/
+          name: desktop-${{ matrix.platform }}
+          path: dist/desktop/
+          if-no-files-found: error
+
+  macos:
+    name: macOS (arm64 + x64 CLI, coordinator & desktop)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          key: macos-all
+      - name: Build macOS release assets
+        shell: bash
+        env:
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
+        run: bash scripts/build-macos.sh --out dist/macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: dist/macos/
+          if-no-files-found: error
 
   release-manifest:
-    name: Signed release manifest (latest.json)
-    needs: [cli, desktop]
+    name: Assemble & verify release bundle
+    needs: [cli, desktop, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Install SquashFS inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Assemble release assets and latest.json
+      - name: Assemble release assets, latest.json, and SHA256SUMS.txt
         shell: bash
         env:
           REBORN_SIGNING_KEY: ${{ secrets.REBORN_SIGNING_KEY }}
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
           GITHUB_REPO: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_SHORT: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mkdir -p release
-          VERSION="${REF_NAME#v}"
-          BASE_URL="https://github.com/${GITHUB_REPO}/releases/download/${REF_NAME}"
-          REBORN_BIN="artifacts/reborn-x86_64-unknown-linux-gnu/reborn"
-          chmod +x "$REBORN_BIN"
-
-          TARGETS_JSON="{}"
-          add_target() {
-            local key="$1"
-            local src="$2"
-            local dst_name="$3"
-            [ -f "$src" ] || return 0
-            cp "$src" "release/${dst_name}"
-            local sha
-            sha="$(sha256sum "release/${dst_name}" | awk '{print $1}')"
-            local url="${BASE_URL}/${dst_name}"
-            if [ -n "${REBORN_SIGNING_KEY:-}" ]; then
-              local sig
-              sig="$("$REBORN_BIN" update sign --target "$key" --version "$VERSION" --sha256 "$sha")"
-              TARGETS_JSON="$(jq --arg k "$key" --arg u "$url" --arg s "$sha" --arg g "$sig" \
-                '. + {($k): {url: $u, sha256: $s, signature: $g}}' <<<"$TARGETS_JSON")"
-            else
-              TARGETS_JSON="$(jq --arg k "$key" --arg u "$url" --arg s "$sha" \
-                '. + {($k): {url: $u, sha256: $s}}' <<<"$TARGETS_JSON")"
-            fi
-          }
-
-          add_target "linux-x86_64-cli"          "artifacts/reborn-x86_64-unknown-linux-gnu/reborn"                     "reborn-linux-x86_64"
-          add_target "linux-aarch64-cli"         "artifacts/reborn-aarch64-unknown-linux-gnu/reborn"                    "reborn-linux-aarch64"
-          add_target "windows-x86_64-cli"        "artifacts/reborn-x86_64-pc-windows-msvc/reborn.exe"                   "reborn-windows-x86_64.exe"
-          add_target "linux-x86_64-coordinator"  "artifacts/reborn-x86_64-unknown-linux-gnu/reborn-coordinator"         "reborn-coordinator-linux-x86_64"
-          add_target "linux-aarch64-coordinator" "artifacts/reborn-aarch64-unknown-linux-gnu/reborn-coordinator"        "reborn-coordinator-linux-aarch64"
-          add_target "windows-x86_64-coordinator" "artifacts/reborn-x86_64-pc-windows-msvc/reborn-coordinator.exe"      "reborn-coordinator-windows-x86_64.exe"
-
-          APPIMAGE_X64="$(find artifacts/desktop-ubuntu-22.04 -name '*.AppImage' | head -n 1 || true)"
-          APPIMAGE_ARM="$(find artifacts/desktop-ubuntu-24.04-arm -name '*.AppImage' | head -n 1 || true)"
-          NSIS_WIN="$(find artifacts/desktop-windows-latest -name '*-setup.exe' | head -n 1 || true)"
-          [ -n "$APPIMAGE_X64" ] && add_target "linux-x86_64-appimage"  "$APPIMAGE_X64" "reborn-desktop-linux-x86_64.AppImage"
-          [ -n "$APPIMAGE_ARM" ] && add_target "linux-aarch64-appimage" "$APPIMAGE_ARM" "reborn-desktop-linux-aarch64.AppImage"
-          [ -n "$NSIS_WIN" ]     && add_target "windows-x86_64-nsis"    "$NSIS_WIN"     "reborn-desktop-windows-x86_64-setup.exe"
-
-          jq -n \
-            --arg version "$VERSION" \
-            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg release_url "https://github.com/${GITHUB_REPO}/releases/tag/${REF_NAME}" \
-            --argjson targets "$TARGETS_JSON" \
-            '{version: $version, pub_date: $pub_date, release_url: $release_url, targets: $targets}' \
-            > release/latest.json
+          python3 scripts/assemble-release.py assemble \
+            --artifacts-dir artifacts \
+            --output-dir release \
+            --github-repo "${GITHUB_REPO}" \
+            --github-ref "${GITHUB_REF_FULL}" \
+            --github-ref-name "${GITHUB_REF_SHORT}"
       - uses: actions/upload-artifact@v4
         with:
           name: release-bundle
           path: release/
-      - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release on tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-manifest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          test -s release/latest.json
+          test -s release/SHA256SUMS.txt
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPO}" --clobber
           else

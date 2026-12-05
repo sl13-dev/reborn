@@ -96,16 +96,24 @@ pub struct UpdaterConfig {
     pub install_override: Option<InstallInfo>,
 }
 
+fn resolve_public_key(env_key: Option<String>, builtin_key: Option<&str>) -> Option<String> {
+    env_key.filter(|s| !s.trim().is_empty()).or_else(|| {
+        builtin_key
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    })
+}
+
 impl UpdaterConfig {
     pub fn for_component(component: Component, current_version: &str, auto_update: bool) -> Self {
         let manifest_url = std::env::var("REBORN_UPDATE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_string());
-        let public_key_hex = std::env::var("REBORN_UPDATE_PUBKEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| BUILTIN_PUBLIC_KEY_HEX.map(str::to_string));
+        let public_key_hex = resolve_public_key(
+            std::env::var("REBORN_UPDATE_PUBKEY").ok(),
+            BUILTIN_PUBLIC_KEY_HEX,
+        );
         Self {
             component,
             current_version: current_version.to_string(),
@@ -699,5 +707,19 @@ mod tests {
         assert!(bad_updater.download_and_stage().await.is_err());
 
         srv.abort();
+    }
+
+    #[test]
+    fn resolve_public_key_ignores_empty_or_whitespace_values() {
+        assert_eq!(resolve_public_key(None, Some("")), None);
+        assert_eq!(resolve_public_key(Some("  ".into()), Some(" \t ")), None);
+        assert_eq!(
+            resolve_public_key(Some("".into()), Some("abcd")),
+            Some("abcd".into())
+        );
+        assert_eq!(
+            resolve_public_key(Some("ef01".into()), Some("abcd")),
+            Some("ef01".into())
+        );
     }
 }
