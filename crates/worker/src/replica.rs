@@ -125,8 +125,14 @@ async fn probe(
     account_id: String,
 ) -> Option<LocalFingerprint> {
     let cfg = ctx.nntp_config(profile).ok()?;
+    let is_shared = shared(ctx, profile);
     ctx.replica
-        .use_account(shared(ctx, profile), wait, async {
+        .use_account(is_shared, wait, async {
+            if is_shared {
+                // Release pooled upload sockets (even if port/TLS differ)
+                // before opening a probe connection on the shared account.
+                ctx.nntp_pool.close_all().await;
+            }
             let value = tokio::time::timeout(
                 PROBE_TIMEOUT,
                 reborn_nntp::replica::fingerprint(&cfg, account_id),
@@ -198,8 +204,9 @@ async fn run_task(
         .use_account(is_shared, false, async {
             if is_shared {
                 // Release any warm upload sockets pooled for this same account
-                // before opening checker connections.
-                ctx.nntp_pool.close_account(&cfg).await;
+                // (even if profiles differ in port/TLS) before opening checker
+                // connections.
+                ctx.nntp_pool.close_all().await;
             }
             let check = reborn_nntp::replica::check(&cfg, segments, max_conns);
             tokio::time::timeout(CHECK_TIMEOUT, check).await.ok()?.ok()

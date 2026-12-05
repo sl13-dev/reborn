@@ -77,6 +77,19 @@ pub fn encoded_len_bound(n: usize, line_len: usize) -> usize {
 /// Encodes one part, appending the complete article body (headers, data,
 /// trailer, CRLF line endings) to `out`. Returns the CRC32 of `data`.
 pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result<u32, YencError> {
+    let crc = crc32fast::hash(data);
+    encode_part_with_crc(data, h, crc, out)?;
+    Ok(crc)
+}
+
+/// Same as [`encode_part`], reusing a caller-computed `crc` of `data` to avoid
+/// scanning the payload a second time.
+pub fn encode_part_with_crc(
+    data: &[u8],
+    h: &PartHeader<'_>,
+    crc: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), YencError> {
     validate_name(h.name)?;
     if h.part == 0 || h.total == 0 || h.part > h.total {
         return Err(YencError::MalformedHeader("part/total"));
@@ -86,7 +99,6 @@ pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result
     } else {
         h.line_len
     };
-    let crc = crc32fast::hash(data);
     out.reserve(encoded_len_bound(data.len(), line_len));
 
     let mut hdr = String::with_capacity(256);
@@ -118,7 +130,7 @@ pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result
     }
     hdr.push_str("\r\n");
     out.extend_from_slice(hdr.as_bytes());
-    Ok(crc)
+    Ok(())
 }
 
 fn encode_data(data: &[u8], line_len: usize, out: &mut Vec<u8>) {

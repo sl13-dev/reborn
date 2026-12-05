@@ -454,14 +454,25 @@ impl CheckpointStore {
     }
 
     pub fn segments(&self, file_id: &str) -> Result<Vec<SegmentRecord>, StoreError> {
+        self.segments_from(file_id, 0)
+    }
+
+    /// Loads segments for `file_id` starting at `start_idx` (inclusive),
+    /// skipping any already-confirmed prefix that `read_loop` will not inspect.
+    pub fn segments_from(
+        &self,
+        file_id: &str,
+        start_idx: u64,
+    ) -> Result<Vec<SegmentRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut st = conn.prepare(
+        let mut st = conn.prepare_cached(
             "SELECT idx, message_id, offset, len, crc32, article_bytes, status FROM segments
-             WHERE file_id = ?1 ORDER BY idx",
+             WHERE file_id = ?1 AND idx >= ?2 ORDER BY idx",
         )?;
-        Ok(st
-            .query_map([file_id], seg_from_row)?
-            .collect::<Result<_, _>>()?)
+        let rows = st
+            .query_map(params![file_id, start_idx as i64], seg_from_row)?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
     }
 
     /// Records the Message-ID a segment will be posted under. Idempotent:

@@ -562,6 +562,10 @@ impl WorkerContext {
         let plan = self.plan_accounts(nzb_link.is_some())?;
         let engine = self.engine(&plan, par2_allowed)?;
         let (source, resolved) = if let Some(nzb_link) = nzb_link {
+            // Release any idle upload sockets before `resolve_nzb` inspects
+            // or downloads from Usenet so shared accounts never exceed their
+            // connection limit (even if profiles differ in port or TLS).
+            self.nntp_pool.close_all().await;
             let fetch = plan.fetch.clone().unwrap_or(NzbFetch::SEQUENTIAL);
             tokio::select! {
                 result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link, fetch.clone())) => result?,

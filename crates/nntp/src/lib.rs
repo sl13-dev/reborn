@@ -234,9 +234,6 @@ pub struct NntpConnection {
     io_timeout: Duration,
     pub info: ServerInfo,
     max_body: usize,
-    /// Reusable scratch buffer for dot-stuffed article payloads (avoids a
-    /// ~750 KiB allocation per posted article).
-    post_buf: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -290,7 +287,6 @@ impl NntpConnection {
             io_timeout: Duration::from_secs(cfg.io_timeout_secs.max(1)),
             info: ServerInfo::default(),
             max_body: DEFAULT_MAX_BODY,
-            post_buf: Vec::new(),
         };
         let greet = conn.read_response().await?;
         match greet.code {
@@ -404,30 +400,24 @@ impl NntpConnection {
         // From here on, any I/O failure is ambiguous: the server may have
         // received and accepted the full article.
         let send = async {
-            let Self {
-                stream,
-                io_timeout,
-                post_buf,
-                ..
-            } = self;
-            post_buf.clear();
-            article.encode_dot_stuffed_into(post_buf);
+            // Stream zero-copy dot-stuffed slices directly into `BufStream`
+            // (256 KiB buffer) in `WRITE_PIECE` chunks — zero intermediate
+            // copy for yEnc bodies (which already escape leading dots).
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(4);
+            article.visit_dot_stuffed_slices(|s| slices.push(s));
             // The timeout applies to each piece, not to the whole article: a
             // slow but moving upload (many connections sharing a thin link)
             // must not be mistaken for a dead connection.
-            for piece in post_buf.chunks(WRITE_PIECE) {
-                tokio::time::timeout(*io_timeout, stream.write_all(piece))
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+            for slice in slices {
+                for piece in slice.chunks(WRITE_PIECE) {
+                    tokio::time::timeout(self.io_timeout, self.stream.write_all(piece))
+                        .await
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+                }
             }
-            tokio::time::timeout(*io_timeout, stream.flush())
+            tokio::time::timeout(self.io_timeout, self.stream.flush())
                 .await
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-            // Keep memory bounded after unusually large articles.
-            if post_buf.capacity() > 2 * 1024 * 1024 {
-                post_buf.clear();
-                post_buf.shrink_to(1024 * 1024);
-            }
             Ok::<(), std::io::Error>(())
         };
         if send.await.is_err() {

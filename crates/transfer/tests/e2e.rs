@@ -1440,3 +1440,208 @@ fn recommended_buffer_budget_scales_with_connections() {
     };
     assert!(high.recommended_buffer_budget() > reborn_transfer::engine::DEFAULT_BUFFER_BUDGET);
 }
+
+#[tokio::test]
+async fn stale_pooled_connection_recovers_without_account_error() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Minimal server: connection #1 authenticates cleanly, then simulates an
+    // idle session expiry (`480`) on the very first `POST`. Connection #2
+    // accepts `POST` normally.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conn_num_srv = Arc::clone(&conn_num);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            let n = conn_num_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(sock);
+                let _ = reader.get_mut().write_all(b"200 ready\r\n").await;
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = String::from_utf8_lossy(&line).trim().to_ascii_uppercase();
+                    if cmd.starts_with("AUTHINFO USER") {
+                        let _ = reader.get_mut().write_all(b"381 pass\r\n").await;
+                    } else if cmd.starts_with("AUTHINFO PASS") {
+                        let _ = reader.get_mut().write_all(b"281 ok\r\n").await;
+                    } else if cmd == "CAPABILITIES" {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"101 caps\r\nPOST\r\n.\r\n")
+                            .await;
+                    } else if cmd == "POST" {
+                        if n == 0 {
+                            // Stale idle session returning 480 before 340.
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"480 session timed out\r\n")
+                                .await;
+                            break;
+                        }
+                        let _ = reader.get_mut().write_all(b"340 send\r\n").await;
+                        loop {
+                            line.clear();
+                            if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == b".\r\n" {
+                                break;
+                            }
+                        }
+                        let _ = reader.get_mut().write_all(b"240 ok\r\n").await;
+                    } else if cmd == "QUIT" {
+                        let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg_nntp =
+        NntpConfig::new("127.0.0.1", addr.port(), false).with_credentials("u", Secret::new("p"));
+    let pool = Arc::new(NntpPool::new());
+    // Seed the pool with connection #1 (which will return 480 on first POST).
+    let stale = reborn_nntp::NntpConnection::connect(&cfg_nntp)
+        .await
+        .unwrap();
+    assert!(pool.put(&cfg_nntp, stale, 1).is_none());
+
+    let origin = HttpOrigin::start().await;
+    let size = SEG * 2;
+    origin.add("tiny.bin", FileSpec::new(size, 99));
+    let e = Engine::new(
+        EngineConfig {
+            segment_size: SEG,
+            nntp_connections: 1,
+            newsgroups: vec!["alt.binaries.test".into()],
+            par2: Par2Config::disabled(),
+            ..Default::default()
+        },
+        cfg_nntp,
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap()
+    .with_pool(Arc::clone(&pool));
+
+    let p = Arc::new(Progress::default());
+    let out = transfer_job(
+        &e,
+        "job-stale",
+        vec![input(&origin, "tiny.bin", size, "f-stale")],
+        &TransferControl::new(),
+        std::slice::from_ref(&p),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.files[0].posted, 2);
+    assert_eq!(p.snapshot().post_retries, 0);
+    assert_eq!(conn_num.load(Ordering::SeqCst), 2);
+    pool.close_all().await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unconfirmed_segment_inside_prefix_is_reconciled() {
+    use reborn_transfer::checkpoint::{FileRecord, FileStatus, SegmentRecord};
+
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = SEG * 3;
+    origin.add("partial.bin", FileSpec::new(size, 77));
+    let store = CheckpointStore::open_in_memory().unwrap();
+
+    // Seed a file whose `confirmed_contiguous` claims 2, while segment 1 is
+    // still `planned` (defense-in-depth check in `read_loop`).
+    let rec = FileRecord {
+        file_id: "f-prefix".into(),
+        job_id: "job-prefix".into(),
+        file_index: 0,
+        original_name: "partial.bin".into(),
+        original_path: vec![],
+        publish_name: "pub-prefix.bin".into(),
+        size,
+        segment_size: SEG,
+        total_segments: 3,
+        validators: None,
+        confirmed_contiguous: 0,
+        sha_state: None,
+        crc_state: None,
+        sha256: None,
+        sample_hash: None,
+        status: FileStatus::InProgress,
+        resets: 0,
+        media_info: None,
+    };
+    store.get_or_create_file(&rec).unwrap();
+    let seg0_bytes = synthetic::bytes(77, 0, SEG as usize);
+    let seg1_bytes = synthetic::bytes(77, SEG, SEG as usize);
+    let seg0 = SegmentRecord {
+        idx: 0,
+        message_id: "seg0@example.test".into(),
+        offset: 0,
+        len: SEG,
+        crc32: crc32fast::hash(&seg0_bytes),
+        article_bytes: None,
+        confirmed: false,
+    };
+    let seg1 = SegmentRecord {
+        idx: 1,
+        message_id: "seg1@example.test".into(),
+        offset: SEG,
+        len: SEG,
+        crc32: crc32fast::hash(&seg1_bytes),
+        article_bytes: None,
+        confirmed: false,
+    };
+    store.plan_segment("f-prefix", &seg0).unwrap();
+    store.plan_segment("f-prefix", &seg1).unwrap();
+    store.confirm_segment("f-prefix", 0, SEG + 100).unwrap();
+    // Force `confirmed_contiguous = 2` while segment 1 is still unconfirmed.
+    let mut sha = reborn_core::ResumableSha256::new();
+    sha.update(&seg0_bytes);
+    sha.update(&seg1_bytes);
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&seg0_bytes);
+    crc.update(&seg1_bytes);
+    store
+        .advance_checkpoint("f-prefix", 2, &sha.snapshot(), crc.finalize())
+        .unwrap();
+
+    let e = Engine::new(
+        EngineConfig {
+            segment_size: SEG,
+            nntp_connections: 2,
+            newsgroups: vec!["alt.binaries.test".into()],
+            par2: Par2Config::disabled(),
+            ..Default::default()
+        },
+        nntp_cfg(&m),
+        store,
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+
+    let out = transfer_job(
+        &e,
+        "job-prefix",
+        vec![input(&origin, "partial.bin", size, "f-prefix")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.files[0].record.status, FileStatus::Complete);
+    // Segments 1 and 2 must both have been posted (segment 0 was confirmed).
+    assert_eq!(out.files[0].posted, 2);
+}

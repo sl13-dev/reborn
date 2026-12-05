@@ -2,8 +2,8 @@
 //!
 //! Reuses live TCP+TLS+AUTH connections across files of the same job
 //! (including PAR 2.0 companion volumes) and across consecutive jobs in a
-//! worker, eliminating per-file TLS handshakes, `AUTHINFO` round-trips,
-//! poster start stagger and TCP slow-start.
+//! worker, eliminating per-file TLS handshakes, `AUTHINFO` round-trips and
+//! poster start stagger.
 
 use reborn_nntp::{NntpConfig, NntpConnection};
 use std::collections::{HashMap, VecDeque};
@@ -11,7 +11,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Default time an unused connection may remain pooled before being discarded.
-pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(90);
+/// Kept well below common Usenet/NAT idle timeouts while still covering
+/// inter-job transitions.
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(45);
 
 /// Maximum time spent sending `QUIT` when draining the pool on shutdown/pause.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -130,9 +132,10 @@ impl NntpPool {
         let overflow = {
             let mut map = self.entries.lock().unwrap();
             let q = map.entry(key).or_default();
-            // Evict expired entries from the oldest end first.
+            // Evict expired entries and any excess over `max_idle` from the
+            // oldest end first.
             while let Some(front) = q.front() {
-                if now.duration_since(front.idle_since) >= self.idle_ttl {
+                if now.duration_since(front.idle_since) >= self.idle_ttl || q.len() > max_idle {
                     if let Some(e) = q.pop_front() {
                         expired.push(e.conn);
                     }
@@ -166,6 +169,33 @@ impl NntpPool {
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    /// Trims expired or excess idle connections for `cfg` down to `max_idle`
+    /// and closes any evicted connections cleanly (`QUIT`).
+    pub async fn trim(&self, cfg: &NntpConfig, max_idle: usize) {
+        let key = PoolKey::from_config(cfg);
+        let now = Instant::now();
+        let evicted: Vec<NntpConnection> = {
+            let mut map = self.entries.lock().unwrap();
+            let mut out = Vec::new();
+            if let Some(q) = map.get_mut(&key) {
+                while let Some(front) = q.front() {
+                    if now.duration_since(front.idle_since) >= self.idle_ttl || q.len() > max_idle {
+                        if let Some(e) = q.pop_front() {
+                            out.push(e.conn);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if q.is_empty() {
+                    map.remove(&key);
+                }
+            }
+            out
+        };
+        quit_all(evicted).await;
     }
 
     /// Closes all idle connections for a single account (e.g. before a shared
@@ -242,6 +272,23 @@ mod tests {
         assert!(pool.put(&cfg, c, 2).is_none());
         tokio::time::sleep(Duration::from_millis(35)).await;
         assert!(pool.take(&cfg).is_none());
+        assert_eq!(pool.idle_count(&cfg), 0);
+    }
+
+    #[tokio::test]
+    async fn trim_evicts_excess_idle_connections() {
+        let m = MockNntp::start(MockNntpConfig::default()).await;
+        let cfg = NntpConfig::new("127.0.0.1", m.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        let pool = NntpPool::new();
+        for _ in 0..4 {
+            let c = NntpConnection::connect(&cfg).await.unwrap();
+            assert!(pool.put(&cfg, c, 4).is_none());
+        }
+        assert_eq!(pool.idle_count(&cfg), 4);
+        pool.trim(&cfg, 2).await;
+        assert_eq!(pool.idle_count(&cfg), 2);
+        pool.close_all().await;
         assert_eq!(pool.idle_count(&cfg), 0);
     }
 }

@@ -57,6 +57,16 @@ impl TransferControl {
         &self.cancel
     }
 
+    /// Derives a child control sharing the same pause state whose cancellation
+    /// is triggered by either the parent or the child independently.
+    pub fn child(&self) -> Self {
+        Self {
+            cancel: self.cancel.child_token(),
+            paused_tx: Arc::clone(&self.paused_tx),
+            paused_rx: self.paused_rx.clone(),
+        }
+    }
+
     /// Resolves when not paused (or when cancelled).
     pub async fn wait_while_paused(&self) {
         let mut rx = self.paused_rx.clone();

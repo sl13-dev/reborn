@@ -273,6 +273,7 @@ struct SegJob {
     idx: u64,
     offset: u64,
     data: Bytes,
+    crc32: u32,
     message_id: String,
     needs_stat: bool,
     file_crc32: Option<u32>,
@@ -946,6 +947,19 @@ impl Engine {
         let job_rx = Arc::new(AsyncMutex::new(job_rx));
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
 
+        if ctx.cfg.split.is_some() {
+            // Release all idle pooled connections BEFORE spawning `read_loop`
+            // so an NZB download sharing the same account never competes with
+            // parked upload sockets (even if profiles differ in port/TLS).
+            self.pool.close_all().await;
+        } else {
+            // Trim excess idle connections if an account's connection budget
+            // shrank (e.g. multi-account split or config change).
+            for a in &self.accounts {
+                self.pool.trim(&a.nntp, a.connections).await;
+            }
+        }
+
         let reader = {
             let ctx = Arc::clone(&ctx);
             let ev_tx = ev_tx.clone();
@@ -961,13 +975,6 @@ impl Engine {
                 r
             })
         };
-        if ctx.cfg.split.is_some() {
-            // Ensure idle pooled connections never compete with an adaptive
-            // NZB download/upload split sharing the same account.
-            for a in &self.accounts {
-                self.pool.close_account(&a.nntp).await;
-            }
-        }
 
         let poster_count = ctx.cfg.nntp_connections.min(total as usize).max(1);
         let posters: Vec<_> = (0..poster_count)
@@ -1025,6 +1032,10 @@ impl Engine {
         let mut pending_checkpoint: Option<(u64, Sha256State, u32)> = None;
         let mut last_flush = Instant::now();
         let mut first_error: Option<TransferError> = None;
+        // Once any SQLite flush fails, never advance the checkpoint in a later
+        // flush — otherwise `confirmed_contiguous` could leapfrog segments
+        // whose `confirm` was lost in the failed batch.
+        let mut store_failed = false;
         let mut posted = 0u64;
 
         let handle_event = |ev: Event,
@@ -1072,35 +1083,57 @@ impl Engine {
             }
         };
 
-        while let Some(ev) = ev_rx.recv().await {
-            handle_event(
-                ev,
-                &mut posted,
-                &mut contiguous,
-                &mut pending,
-                &mut pending_confirms,
-                &mut pending_checkpoint,
-                &mut first_error,
-            );
-            // Coalesce any other already-queued confirmations into this batch.
-            while pending_confirms.len() < CONFIRM_BATCH_MAX {
-                match ev_rx.try_recv() {
-                    Ok(ev2) => handle_event(
-                        ev2,
-                        &mut posted,
-                        &mut contiguous,
-                        &mut pending,
-                        &mut pending_confirms,
-                        &mut pending_checkpoint,
-                        &mut first_error,
-                    ),
-                    Err(_) => break,
+        loop {
+            let has_pending = !pending_confirms.is_empty() || pending_checkpoint.is_some();
+            let ev_opt = if has_pending && !store_failed {
+                let deadline = tokio::time::Instant::from_std(last_flush + CONFIRM_FLUSH_INTERVAL);
+                tokio::select! {
+                    ev = ev_rx.recv() => Some(ev),
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            } else {
+                Some(ev_rx.recv().await)
+            };
+
+            let mut channel_closed = false;
+            if let Some(received) = ev_opt {
+                match received {
+                    Some(ev) => {
+                        handle_event(
+                            ev,
+                            &mut posted,
+                            &mut contiguous,
+                            &mut pending,
+                            &mut pending_confirms,
+                            &mut pending_checkpoint,
+                            &mut first_error,
+                        );
+                        // Coalesce any other already-queued confirmations into this batch.
+                        while pending_confirms.len() < CONFIRM_BATCH_MAX {
+                            match ev_rx.try_recv() {
+                                Ok(ev2) => handle_event(
+                                    ev2,
+                                    &mut posted,
+                                    &mut contiguous,
+                                    &mut pending,
+                                    &mut pending_confirms,
+                                    &mut pending_checkpoint,
+                                    &mut first_error,
+                                ),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    None => channel_closed = true,
                 }
             }
-            if (!pending_confirms.is_empty() || pending_checkpoint.is_some())
-                && (pending_confirms.len() >= CONFIRM_BATCH_MAX
-                    || last_flush.elapsed() >= CONFIRM_FLUSH_INTERVAL)
-            {
+
+            let should_flush = !store_failed
+                && (!pending_confirms.is_empty() || pending_checkpoint.is_some())
+                && (channel_closed
+                    || pending_confirms.len() >= CONFIRM_BATCH_MAX
+                    || last_flush.elapsed() >= CONFIRM_FLUSH_INTERVAL);
+            if should_flush {
                 let id = ctx.file_id.clone();
                 let batch = std::mem::take(&mut pending_confirms);
                 let cp = pending_checkpoint.take();
@@ -1112,6 +1145,7 @@ impl Engine {
                     })
                     .await
                 {
+                    store_failed = true;
                     ctx.stop.cancel();
                     if first_error.is_none() {
                         first_error = Some(e.into());
@@ -1119,23 +1153,8 @@ impl Engine {
                 }
                 last_flush = Instant::now();
             }
-        }
-        if !pending_confirms.is_empty() || pending_checkpoint.is_some() {
-            let id = ctx.file_id.clone();
-            let batch = std::mem::take(&mut pending_confirms);
-            let cp = pending_checkpoint.take();
-            if let Err(e) = self
-                .store
-                .run(move |s| {
-                    let cp_ref = cp.as_ref().map(|(c, sha, crc)| (*c, sha, *crc));
-                    s.confirm_and_advance_batch(&id, &batch, cp_ref)
-                })
-                .await
-            {
-                ctx.stop.cancel();
-                if first_error.is_none() {
-                    first_error = Some(e.into());
-                }
+            if channel_closed {
+                break;
             }
         }
 
@@ -1463,12 +1482,13 @@ async fn read_loop(
         (None, None, false, false)
     };
 
-    // Load any previously planned/confirmed segments once up front so fresh
-    // files make zero per-segment SQLite SELECT round-trips.
-    let existing_segments: HashMap<u64, SegmentRecord> = {
+    // Load any previously planned/confirmed segments from `start_idx` once up
+    // front so fresh files make zero per-segment SQLite SELECT round-trips and
+    // resumes do not load already-skipped prefixes.
+    let mut existing_segments: HashMap<u64, SegmentRecord> = {
         let id = ctx.file_id.clone();
         ctx.store
-            .run(move |s| s.segments(&id))
+            .run(move |s| s.segments_from(&id, start_idx))
             .await?
             .into_iter()
             .map(|seg| (seg.idx, seg))
@@ -1594,10 +1614,12 @@ async fn read_loop(
             leftover.advance(take);
             pos += take as u64;
         }
-        let seg_crc = crc32fast::hash(&buf);
+        let mut seg_hasher = crc32fast::Hasher::new();
+        seg_hasher.update(&buf);
+        let seg_crc = seg_hasher.clone().finalize();
         if idx >= hashed_from {
             sha.update(&buf);
-            crc.update(&buf);
+            crc.combine(&seg_hasher);
         }
         let seg_bytes = Bytes::from(buf);
         if let Some(tx) = &par2_tx {
@@ -1610,11 +1632,31 @@ async fn read_loop(
             }
         }
         let snapshot = (sha.snapshot(), crc.clone().finalize());
-        let existing = existing_segments.get(&idx).cloned();
+        let existing = existing_segments.remove(&idx);
         if idx < k {
-            // Already part of the confirmed prefix: verification only.
+            // Already part of the confirmed prefix: verify CRC32 and confirm
+            // the row is actually marked confirmed (defense-in-depth).
             match existing {
-                Some(s) if s.crc32 == seg_crc => continue,
+                Some(s) if s.crc32 == seg_crc && s.confirmed => continue,
+                Some(s) if s.crc32 == seg_crc => {
+                    // Unexpected unconfirmed row inside the prefix: reconcile
+                    // via STAT instead of skipping it.
+                    let job = SegJob {
+                        idx,
+                        offset: idx * seg_size,
+                        data: seg_bytes,
+                        crc32: seg_crc,
+                        message_id: s.message_id,
+                        needs_stat: true,
+                        file_crc32: (idx + 1 == ctx.total).then(|| crc.clone().finalize()),
+                        snapshot,
+                        _permit: permit,
+                    };
+                    if job_tx.send(job).await.is_err() {
+                        return Err(TransferError::Cancelled);
+                    }
+                    continue;
+                }
                 _ => {
                     return Err(TransferError::SourceChanged(format!(
                         "segment {} differs from what was posted",
@@ -1671,6 +1713,7 @@ async fn read_loop(
             idx,
             offset: idx * seg_size,
             data: seg_bytes,
+            crc32: seg_crc,
             message_id,
             needs_stat,
             file_crc32,
@@ -1796,7 +1839,7 @@ fn build_article(ctx: &Ctx, job: &SegJob) -> Result<Article, TransferError> {
         .as_ref()
         .map_or(ctx.publish_name.as_str(), |m| m.yenc_name.as_str());
     let mut body = Vec::new();
-    reborn_yenc::encode_part(
+    reborn_yenc::encode_part_with_crc(
         &job.data,
         &reborn_yenc::PartHeader {
             name: yenc_name,
@@ -1807,6 +1850,7 @@ fn build_article(ctx: &Ctx, job: &SegJob) -> Result<Article, TransferError> {
             file_crc32: job.file_crc32,
             line_len: ctx.cfg.line_len,
         },
+        job.crc32,
         &mut body,
     )
     .map_err(|e| TransferError::Config(format!("yEnc: {e}")))?;
@@ -1861,6 +1905,17 @@ const POSTER_STAGGER: Duration = Duration::from_millis(100);
 /// the sessions it still counts take a while to expire on its side.
 const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
 
+/// Errors that can occur on the very first command of an idle pooled
+/// connection closed or expired by the server before `POST` received `340`.
+/// Excludes `AmbiguousPost`, `PostRejected` (`441` after `340`), and
+/// `PostingNotPermitted` (`440`).
+fn is_pre_post_stale_error(e: &NntpError) -> bool {
+    !matches!(
+        e,
+        NntpError::AmbiguousPost | NntpError::PostRejected { .. } | NntpError::PostingNotPermitted
+    )
+}
+
 async fn post_loop(
     ctx: &Ctx,
     account: usize,
@@ -1914,12 +1969,12 @@ async fn post_loop(
                     return Ok(());
                 }
                 if conn.is_none()
+                    && !retried_stale
                     && ctx.cfg.split.is_none()
                     && let Some(c) = ctx.pool.take(&ctx.accounts[account])
                 {
                     conn = Some((c, OpenConn::new(&ctx.progress, None)));
                     reused = true;
-                    staggered = true;
                 }
                 if conn.is_none() {
                     if !staggered && !cold_stagger.is_zero() {
@@ -1942,6 +1997,7 @@ async fn post_loop(
                         Ok(c) => {
                             conn = Some((c, OpenConn::new(&ctx.progress, token)));
                             reused = false;
+                            staggered = true;
                         }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e)
@@ -1981,15 +2037,16 @@ async fn post_loop(
                             reused = false;
                             check_first = false;
                         }
-                        Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(_) if reused && !retried_stale => {
-                            // Server closed an idle pooled socket: reconnect
-                            // transparently without burning an attempt.
+                            // Server closed or expired an idle pooled socket:
+                            // discard and open a fresh connection once before
+                            // classifying the error.
                             conn = None;
                             reused = false;
                             retried_stale = true;
                             continue;
                         }
+                        Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e) => {
                             conn = None;
                             reused = false;
@@ -2042,10 +2099,10 @@ async fn post_loop(
                         }
                         ctx.backoff(attempt).await;
                     }
-                    Err(e) if e.is_account_problem() => return Err(e.into()),
-                    Err(e) if reused && !retried_stale && e.is_transient() => {
-                        // Pooled socket was closed by the server before `POST`
-                        // was accepted (not ambiguous): reconnect cleanly once.
+                    Err(e) if reused && !retried_stale && is_pre_post_stale_error(&e) => {
+                        // Pooled socket was closed or expired by the server
+                        // before `POST` received `340`: open one fresh
+                        // connection before classifying as account/fatal.
                         tracing::debug!(
                             segment = job.idx + 1,
                             error = %e,
@@ -2055,6 +2112,7 @@ async fn post_loop(
                         reused = false;
                         retried_stale = true;
                     }
+                    Err(e) if e.is_account_problem() => return Err(e.into()),
                     Err(e) if e.is_transient() => {
                         reused = false;
                         tracing::warn!(segment = job.idx + 1, error = %e, "post failed, retrying");

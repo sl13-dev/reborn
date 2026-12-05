@@ -89,18 +89,18 @@ impl Article {
         (self.header_block.len() + self.body.len()) as u64
     }
 
-    /// Encodes headers + dot-stuffed body + terminating `.\r\n` directly into `out`.
-    pub fn encode_dot_stuffed_into(&self, out: &mut Vec<u8>) {
-        out.reserve(self.header_block.len() + self.body.len() + 64);
-        out.extend_from_slice(&self.header_block);
+    /// Yields contiguous zero-copy slices that together form headers +
+    /// dot-stuffed body + terminating `.\r\n`. For yEnc bodies (which already
+    /// escape leading `.` on every line), the entire body is yielded as a
+    /// single contiguous slice with zero extra copies.
+    pub(crate) fn visit_dot_stuffed_slices<'a>(&'a self, mut f: impl FnMut(&'a [u8])) {
+        f(&self.header_block);
         let body = &self.body;
         if !body.is_empty() {
             let mut start = 0usize;
             if body[0] == b'.' {
-                out.push(b'.');
+                f(b".");
             }
-            // Only lines beginning with '.' need an extra leading '.'; copy all
-            // intervening lines in contiguous spans.
             let mut i = 0usize;
             while i + 1 < body.len() {
                 let Some(rel) = body[i..body.len() - 1].iter().position(|&b| b == b'\n') else {
@@ -108,18 +108,24 @@ impl Article {
                 };
                 let nl = i + rel;
                 if body[nl + 1] == b'.' {
-                    out.extend_from_slice(&body[start..=nl]);
-                    out.push(b'.');
+                    f(&body[start..=nl]);
+                    f(b".");
                     start = nl + 1;
                 }
                 i = nl + 1;
             }
-            out.extend_from_slice(&body[start..]);
+            f(&body[start..]);
             if !body.ends_with(b"\r\n") {
-                out.extend_from_slice(b"\r\n");
+                f(b"\r\n");
             }
         }
-        out.extend_from_slice(b".\r\n");
+        f(b".\r\n");
+    }
+
+    /// Encodes headers + dot-stuffed body + terminating `.\r\n` directly into `out`.
+    pub fn encode_dot_stuffed_into(&self, out: &mut Vec<u8>) {
+        out.reserve(self.header_block.len() + self.body.len() + 64);
+        self.visit_dot_stuffed_slices(|slice| out.extend_from_slice(slice));
     }
 
     /// Writes headers + dot-stuffed body + terminating `.\r\n`.

@@ -677,6 +677,7 @@ pub async fn run_loop_with_updates(
                 c
             }
             Err(CoordError::Unauthorized) => {
+                ctx.nntp_pool.close_all().await;
                 ctx.status.record_error(
                     crate::status::ErrorKind::Coordinator,
                     &CoordError::Unauthorized.to_string(),
@@ -780,7 +781,7 @@ pub async fn run_loop_with_updates(
                 let req = proto::CompleteRequest {
                     assignment_id: a.assignment_id.clone(),
                     lease_token: a.lease_token.clone(),
-                    nzb_xml: r.nzb_xml.clone(),
+                    nzb_xml: r.nzb_xml,
                     files: r
                         .outcome
                         .files
@@ -878,6 +879,9 @@ pub async fn run_loop_with_updates(
         if let Some(c) = &current {
             *c.lock().await = None;
         }
+        if outcome.is_err() {
+            ctx.nntp_pool.close_all().await;
+        }
         outcome?;
     }
 }
@@ -920,13 +924,14 @@ impl crate::runner::DuplicateChecker for CoordinatorDuplicateChecker {
         if resp.status != proto::DuplicateStatus::NeedSamples {
             return false;
         }
-        // Phase 2: read 3 x 64 KiB windows per file in parallel and verify.
+        // Phase 2: read 3 x 64 KiB windows per file in parallel across files.
+        let sample_futs = inputs.iter().map(|f| {
+            crate::runner::compute_source_sample_hash(f.source.as_ref(), f.size, &self.control)
+        });
+        let samples = futures::future::join_all(sample_futs).await;
         let mut files = Vec::with_capacity(inputs.len());
-        for f in inputs {
-            let Some(sample_hash) =
-                crate::runner::compute_source_sample_hash(f.source.as_ref(), f.size, &self.control)
-                    .await
-            else {
+        for (f, sample_opt) in inputs.iter().zip(samples) {
+            let Some(sample_hash) = sample_opt else {
                 return false;
             };
             files.push(proto::DuplicateCheckFile {
