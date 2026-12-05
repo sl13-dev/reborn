@@ -308,7 +308,18 @@ impl NntpConnection {
         if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
             conn.authenticate(user, pass).await?;
         }
-        conn.info.capabilities = conn.capabilities().await.unwrap_or_default();
+        conn.info.capabilities = match conn.capabilities().await {
+            Ok(caps) => caps,
+            // Legacy servers that do not implement RFC 3977 CAPABILITIES reply
+            // with 500/501/503 on a clean, synchronized connection. Network,
+            // timeout, protocol or service-refusal errors must propagate so we
+            // never hand back a dead or desynchronized socket.
+            Err(NntpError::Unexpected {
+                code: 500 | 501 | 503,
+                ..
+            }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
         Ok(conn)
     }
 
@@ -359,11 +370,20 @@ impl NntpConnection {
     /// `CAPABILITIES` (RFC 3977 §5.2). Errors if unsupported.
     pub async fn capabilities(&mut self) -> Result<Vec<String>, NntpError> {
         let r = self.command("CAPABILITIES").await?;
-        if r.code != 101 {
-            return Err(NntpError::Unexpected {
-                code: r.code,
-                msg: r.text,
-            });
+        match r.code {
+            101 => {}
+            400 | 502 => {
+                return Err(NntpError::ServiceUnavailable {
+                    code: r.code,
+                    msg: r.text,
+                });
+            }
+            c => {
+                return Err(NntpError::Unexpected {
+                    code: c,
+                    msg: r.text,
+                });
+            }
         }
         let body = self.read_multiline(64 * 1024).await?;
         Ok(String::from_utf8_lossy(&body)

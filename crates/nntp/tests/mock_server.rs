@@ -215,3 +215,79 @@ async fn accepted_but_lost_articles_are_missing_on_stat() {
     assert!(!c.stat("lost@reborn.invalid").await.unwrap());
     c.quit().await;
 }
+
+#[tokio::test]
+async fn connect_allows_unsupported_capabilities_500() {
+    let m = MockNntp::start(MockNntpConfig {
+        advertise_capabilities: false,
+        ..Default::default()
+    })
+    .await;
+    let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
+    assert!(c.info.capabilities.is_empty());
+    assert_eq!(c.info.post_capability(), None);
+    c.post(&article("nocaps@reborn.invalid")).await.unwrap();
+    assert!(c.stat("nocaps@reborn.invalid").await.unwrap());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn connect_propagates_network_and_timeout_errors_during_capabilities() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    enum CapFault {
+        Drop,
+        Stall,
+        ServiceUnavailable,
+    }
+
+    async fn spawn_stub(fault: CapFault) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            assert!(line.eq_ignore_ascii_case("CAPABILITIES\r\n"), "{line:?}");
+            match fault {
+                CapFault::Drop => {}
+                CapFault::Stall => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                CapFault::ServiceUnavailable => {
+                    let _ = write.write_all(b"400 closing connection\r\n").await;
+                }
+            }
+        });
+        port
+    }
+
+    // Immediate EOF during CAPABILITIES must fail instead of returning a dead socket.
+    let drop_port = spawn_stub(CapFault::Drop).await;
+    let drop_cfg = NntpConfig::new("127.0.0.1", drop_port, false);
+    assert!(matches!(
+        NntpConnection::connect(&drop_cfg).await,
+        Err(NntpError::Io(_))
+    ));
+
+    // Timeout during CAPABILITIES must fail instead of leaving a desynchronized socket.
+    let stall_port = spawn_stub(CapFault::Stall).await;
+    let mut stall_cfg = NntpConfig::new("127.0.0.1", stall_port, false);
+    stall_cfg.io_timeout_secs = 1;
+    assert!(matches!(
+        NntpConnection::connect(&stall_cfg).await,
+        Err(NntpError::Timeout)
+    ));
+
+    // 400 during CAPABILITIES must surface as ServiceUnavailable.
+    let busy_port = spawn_stub(CapFault::ServiceUnavailable).await;
+    let busy_cfg = NntpConfig::new("127.0.0.1", busy_port, false);
+    assert!(matches!(
+        NntpConnection::connect(&busy_cfg).await,
+        Err(NntpError::ServiceUnavailable { code: 400, .. })
+    ));
+}

@@ -1591,37 +1591,14 @@ async fn newznab_api(
                 Err(e) => ApiError::from(e).into_response(),
             }
         }
-        NzRequest::Search { query, cats } => {
+        NzRequest::Search { mut query, cats } => {
             let base = public_base(&st, &headers);
             if nz::asks_unsupported_id(&params) {
                 return xml(StatusCode::OK, nz::results_xml(&base, &[], query.offset, 0));
             }
             let offset = query.offset;
-            let res = if cats.is_empty() {
-                st.store.run(move |s| s.public_search(&query, now())).await
-            } else {
-                // Category is derived from the quality label: filter after
-                // reading, over a bounded window.
-                let mut wide = query.clone();
-                wide.limit = 1000;
-                wide.offset = 0;
-                st.store
-                    .run(move |s| s.public_search(&wide, now()))
-                    .await
-                    .map(|(items, _)| {
-                        let kept: Vec<_> = items
-                            .into_iter()
-                            .filter(|i| nz::matches_cats(i, &cats))
-                            .collect();
-                        let total = kept.len() as i64;
-                        let page = kept
-                            .into_iter()
-                            .skip(query.offset as usize)
-                            .take(query.limit as usize)
-                            .collect();
-                        (page, total)
-                    })
-            };
+            query.cats = cats;
+            let res = st.store.run(move |s| s.public_search(&query, now())).await;
             match res {
                 Ok((items, total)) => xml(
                     StatusCode::OK,
