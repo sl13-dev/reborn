@@ -129,10 +129,12 @@ export default function Workers() {
     const i = setInterval(load, 10000);
     return () => clearInterval(i);
   }, []);
-  // Online first, then the most recently seen.
+  // Online first, then by the name shown. Nothing that changes on every heartbeat (last
+  // seen, current job) takes part, so rows keep their place across refreshes.
   const sorted = [...(workers ?? [])].sort((a, b) => {
     const on = (w: Worker) => (!w.revoked && w.status !== "disconnected" ? 1 : 0);
-    return on(b) - on(a) || (b.current ? 1 : 0) - (a.current ? 1 : 0) || b.last_seen - a.last_seen;
+    const who = (w: Worker) => w.nick ?? w.name;
+    return on(b) - on(a) || who(a).localeCompare(who(b), undefined, { sensitivity: "base", numeric: true }) || a.id.localeCompare(b.id);
   });
   const outdatedOnline = minVersion
     ? (workers ?? []).filter((w) => !w.revoked && w.status !== "disconnected" && isBelowMin(w.app_version, minVersion)).length

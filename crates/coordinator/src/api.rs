@@ -990,6 +990,39 @@ async fn catalog(
     Ok(Json(serde_json::json!({ "files": c })))
 }
 
+#[derive(Deserialize)]
+struct CatalogTitlesQuery {
+    search: Option<String>,
+    confidence: Option<String>,
+    kind: Option<crate::media::Kind>,
+    replica: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// `GET /catalog/titles`: one page of titles with all their files (see
+/// [`Store::catalog_titles`](crate::store::Store::catalog_titles)).
+async fn catalog_titles(
+    State(st): State<Shared>,
+    Query(q): Query<CatalogTitlesQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let filter = crate::store::CatalogFilter {
+        search: q.search,
+        confidence: q.confidence,
+        kind: q.kind,
+        replica: q.replica,
+    };
+    let (files, total) = st
+        .store
+        .run(move |s| {
+            let (rows, total) =
+                s.catalog_titles(&filter, q.limit.unwrap_or(100), q.offset.unwrap_or(0))?;
+            Ok((with_tmdb_catalog(s, rows)?, total))
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "files": files, "total": total })))
+}
+
 async fn download_nzb(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
     nzb_response(&st, id).await
 }
@@ -1925,6 +1958,7 @@ pub fn router(state: Shared) -> Router {
         .route("/workers/{id}/revoke", post(revoke_worker))
         .route("/enrollment-tokens", post(create_enrollment))
         .route("/catalog", get(catalog))
+        .route("/catalog/titles", get(catalog_titles))
         .route("/catalog/events", get(catalog_events))
         .route("/nzbs/{id}", get(download_nzb))
         .route("/nzbs/{id}/check-now", post(check_nzb_now))

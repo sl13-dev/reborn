@@ -410,6 +410,7 @@ CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
 "#,
 ];
 
+mod catalog_titles;
 mod external_nzb;
 mod public_catalog;
 mod public_lists;
@@ -418,6 +419,7 @@ mod replica_tasks;
 mod rounds;
 mod spools;
 mod tmdb;
+pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{PublicItem, PublicQuery};
 pub use public_lists::{
@@ -870,6 +872,49 @@ fn clean_title(s: &str) -> Option<String> {
 
 fn saturating_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// Columns read by [`catalog_row`], in order.
+pub(crate) const CATALOG_COLUMNS: &str = "id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
+                kind, tmdb_id, season, episode, quality, audio,
+                normalized_name, media_info_json, duration_secs, match_source, match_status, warnings_json";
+
+/// One `catalog_files` row selected with [`CATALOG_COLUMNS`].
+pub(crate) fn catalog_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogRow> {
+    let media_info_json: Option<String> = r.get(18)?;
+    let warnings_json: Option<String> = r.get(22)?;
+    Ok(CatalogRow {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        nzb_id: r.get(2)?,
+        original_name: r.get(3)?,
+        publish_name: r.get(4)?,
+        size: r.get(5)?,
+        sha256: r.get(6)?,
+        provenance: r.get(7)?,
+        confidence: r.get(8)?,
+        worker_id: r.get(9)?,
+        published_at: r.get(10)?,
+        kind: kind_at(r, 11)?,
+        tmdb_id: r.get(12)?,
+        season: r.get(13)?,
+        episode: r.get(14)?,
+        quality: r.get(15)?,
+        audio: r.get(16)?,
+        normalized_name: r.get(17)?,
+        media_info: media_info_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok()),
+        duration_secs: r.get(19)?,
+        match_source: r.get(20)?,
+        match_status: r
+            .get::<_, Option<String>>(21)?
+            .unwrap_or_else(|| "confirmed".into()),
+        warnings: warnings_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default(),
+    })
 }
 
 fn kind_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Kind>> {
@@ -3090,14 +3135,12 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<CatalogRow>, StoreError> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
-                kind, tmdb_id, season, episode, quality, audio,
-                normalized_name, media_info_json, duration_secs, match_source, match_status, warnings_json
+        let mut st = c.prepare(&format!(
+            "SELECT {CATALOG_COLUMNS}
              FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
                AND (?2 IS NULL OR confidence = ?2) AND (?4 IS NULL OR kind = ?4)
-             ORDER BY published_at DESC LIMIT ?3",
-        )?;
+             ORDER BY published_at DESC LIMIT ?3"
+        ))?;
         let rows = st.query_map(
             params![
                 search,
@@ -3105,42 +3148,7 @@ impl Store {
                 limit.clamp(1, 1000),
                 kind.map(Kind::as_str)
             ],
-            |r| {
-                let media_info_json: Option<String> = r.get(18)?;
-                let warnings_json: Option<String> = r.get(22)?;
-                Ok(CatalogRow {
-                    id: r.get(0)?,
-                    job_id: r.get(1)?,
-                    nzb_id: r.get(2)?,
-                    original_name: r.get(3)?,
-                    publish_name: r.get(4)?,
-                    size: r.get(5)?,
-                    sha256: r.get(6)?,
-                    provenance: r.get(7)?,
-                    confidence: r.get(8)?,
-                    worker_id: r.get(9)?,
-                    published_at: r.get(10)?,
-                    kind: kind_at(r, 11)?,
-                    tmdb_id: r.get(12)?,
-                    season: r.get(13)?,
-                    episode: r.get(14)?,
-                    quality: r.get(15)?,
-                    audio: r.get(16)?,
-                    normalized_name: r.get(17)?,
-                    media_info: media_info_json
-                        .as_deref()
-                        .and_then(|j| serde_json::from_str(j).ok()),
-                    duration_secs: r.get(19)?,
-                    match_source: r.get(20)?,
-                    match_status: r
-                        .get::<_, Option<String>>(21)?
-                        .unwrap_or_else(|| "confirmed".into()),
-                    warnings: warnings_json
-                        .as_deref()
-                        .and_then(|j| serde_json::from_str(j).ok())
-                        .unwrap_or_default(),
-                })
-            },
+            catalog_row,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

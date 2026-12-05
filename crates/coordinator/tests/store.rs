@@ -921,3 +921,100 @@ fn binary_dedup_multifile_and_unavailable_nzb() {
         .unwrap();
     assert_eq!(st, DuplicateStatus::Unique);
 }
+
+#[test]
+fn catalog_pages_by_title_and_films_are_not_buried_by_episodes() {
+    use reborn_coordinator::media::{Kind, MediaMeta};
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let add = |n: i64, meta: MediaMeta| {
+        s.import_nzb(
+            &nzb_xml(&format!("t{n}")),
+            "indexer",
+            None,
+            "probable",
+            dir.path(),
+            T0 + n,
+        )
+        .unwrap();
+        let id = s
+            .catalog(None, None, 1000)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.published_at == T0 + n)
+            .unwrap()
+            .id;
+        s.set_catalog_meta(id, meta).unwrap();
+    };
+    let film = MediaMeta {
+        kind: Kind::Movie,
+        tmdb_id: 10,
+        season: None,
+        episode: None,
+        quality: "1080p".into(),
+        audio: "spa".into(),
+    };
+    let episode = |tmdb_id: i64, episode: i64| MediaMeta {
+        kind: Kind::Series,
+        tmdb_id,
+        season: Some(1),
+        episode: Some(episode),
+        ..film.clone()
+    };
+    // An old film, then more episodes than a page holds.
+    add(0, film.clone());
+    for e in 1..=3 {
+        add(e, episode(20, e));
+    }
+    for e in 1..=2 {
+        add(3 + e, episode(21, e));
+    }
+    let all = CatalogFilter::default();
+
+    // Two titles per page: both series first (5 files), the film after.
+    let (rows, total) = s.catalog_titles(&all, 2, 0).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(rows.len(), 5, "every file of the page's titles");
+    assert!(rows.iter().all(|r| r.kind == Some(Kind::Series)));
+    assert_eq!(rows[0].tmdb_id, Some(21), "newest title first");
+    let (rows, _) = s.catalog_titles(&all, 2, 2).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.tmdb_id).collect::<Vec<_>>(),
+        [Some(10)]
+    );
+
+    // Films are filtered by the server, so newer episodes cannot hide them.
+    let films = CatalogFilter {
+        kind: Some(Kind::Movie),
+        ..all.clone()
+    };
+    let (rows, total) = s.catalog_titles(&films, 1, 0).unwrap();
+    assert_eq!((rows.len(), total), (1, 1));
+    assert_eq!(rows[0].tmdb_id, Some(10));
+
+    // Search by TMDB id, and replica status (never checked = "unchecked").
+    let by_id = CatalogFilter {
+        search: Some("20".into()),
+        ..all.clone()
+    };
+    let (rows, total) = s.catalog_titles(&by_id, 10, 0).unwrap();
+    assert_eq!((rows.len(), total), (3, 1));
+    // Same status the panel shows: the NZB's replica summary, else "unchecked".
+    let film_nzb = s.catalog_titles(&films, 1, 0).unwrap().0[0].nzb_id.clone();
+    let status = s
+        .nzb_replica_summaries(std::slice::from_ref(&film_nzb))
+        .unwrap()
+        .get(&film_nzb)
+        .map_or("unchecked".to_string(), |r| r.status.clone());
+    let same = CatalogFilter {
+        replica: Some(status),
+        ..all.clone()
+    };
+    assert_eq!(s.catalog_titles(&same, 10, 0).unwrap().1, 3);
+    let verified = CatalogFilter {
+        replica: Some("verified".into()),
+        ..all
+    };
+    let (rows, total) = s.catalog_titles(&verified, 10, 0).unwrap();
+    assert!(rows.is_empty() && total == 0);
+}

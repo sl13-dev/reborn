@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
-import { ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, ShieldCheck, Trash, Check, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { ChevronLeft, ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, ShieldCheck, Trash, Check, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ExternalNzbQueue from "../components/ExternalNzbQueue";
 import { KindTabs, MetaChips, MetaEditor, type KindTab } from "../components/Media";
@@ -380,36 +380,54 @@ function Detail({ g, reload, onError }: { g: Group; reload: () => Promise<unknow
   );
 }
 
+/** Titles per page; the server caps it at 200. */
+const PAGE_SIZES = [25, 50, 100, 200];
+
 export default function Catalog() {
   const { t } = useTranslation();
   const [rows, setRows] = useState<CatalogRow[] | null>(null);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(100);
   const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
   const [conf, setConf] = useState("");
   const [replicaFilter, setReplicaFilter] = useState("");
   const [tab, setTab] = useState<KindTab>("");
   const [msg, setMsg] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
-  const load = () => api.catalog(undefined, conf || undefined).then((r) => setRows(r.files));
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  // Search waits for a pause in typing; it runs on the server over the whole catalog.
   useEffect(() => {
+    const id = setTimeout(() => setQuery(search.trim()), 300);
+    return () => clearTimeout(id);
+  }, [search]);
+  // Paged by title on the server: a page of a few files would split series, and
+  // filtering a capped page here hid every film behind a burst of new episodes.
+  const latest = useRef(0);
+  const load = () => {
+    const seq = ++latest.current;
+    return api
+      .catalogTitles(
+        { search: query || undefined, confidence: conf || undefined, kind: tab || undefined, replica: replicaFilter || undefined },
+        pageSize,
+        page * pageSize,
+      )
+      .then((r) => {
+        if (seq !== latest.current) return; // a newer filter or page answered first
+        setRows(r.files);
+        setTotal(r.total);
+      })
+      .catch((e) => seq === latest.current && setMsg(String((e as Error).message)));
+  };
+  // A new filter starts at the first page.
+  useEffect(() => setPage(0), [query, conf, tab, replicaFilter, pageSize]);
+  useEffect(() => {
+    setRows(null);
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conf]);
-  const groups = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const visible = (rows ?? []).filter(
-      (r) =>
-        (!tab || r.kind === tab) &&
-        (!replicaFilter || (r.replica?.status ?? "unchecked") === replicaFilter) &&
-        (!q ||
-          r.original_name.toLowerCase().includes(q) ||
-          r.normalized_name?.toLowerCase().includes(q) ||
-          r.tmdb?.title?.toLowerCase().includes(q) ||
-          r.tmdb?.episode_name?.toLowerCase().includes(q) ||
-          r.sha256 === q ||
-          String(r.tmdb_id ?? "") === q),
-    );
-    return groupRows(visible);
-  }, [rows, search, tab, replicaFilter]);
+  }, [query, conf, tab, replicaFilter, page, pageSize]);
+  const groups = useMemo(() => groupRows(rows ?? []), [rows]);
   const current = groups.find((g) => g.key === open) ?? null;
   return (
     <div className="space-y-5">
@@ -468,13 +486,33 @@ export default function Catalog() {
         </Card>
       ) : (
         <>
-          <p className="text-sm text-muted">{t("catalog.count", { count: groups.length })}</p>
+          <p className="text-sm text-muted">
+            {t("catalog.count", { count: total })} · {t("jobs.page.range", { from: page * pageSize + 1, to: Math.min(total, page * pageSize + groups.length), total })}
+          </p>
           <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 2xl:grid-cols-6">
             {groups.map((g) => (
               <GroupCard key={g.key} g={g} onOpen={() => setOpen(g.key)} />
             ))}
           </div>
         </>
+      )}
+      {total > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <Select className="h-8" aria-label={t("jobs.page.size")} value={pageSize} onChange={(e) => setPageSize(Number(e.target.value))}>
+            {PAGE_SIZES.map((n) => (
+              <option key={n} value={n}>
+                {t("jobs.page.perPage", { n })}
+              </option>
+            ))}
+          </Select>
+          <span className="ml-auto text-muted">{t("jobs.page.of", { page: page + 1, pages })}</span>
+          <Button size="icon" variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)} aria-label="‹">
+            <ChevronLeft size={16} />
+          </Button>
+          <Button size="icon" variant="outline" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)} aria-label="›">
+            <ChevronRight size={16} />
+          </Button>
+        </div>
       )}
       <Drawer open={!!current} onClose={() => setOpen(null)} title={current?.title ?? ""}>
         {current && <Detail g={current} reload={load} onError={setMsg} />}

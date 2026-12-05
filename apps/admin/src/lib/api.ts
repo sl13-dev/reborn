@@ -77,6 +77,15 @@ export const api = {
     if (confidence) q.set("confidence", confidence);
     return req<{ files: CatalogRow[] }>("GET", `/catalog?${q}`);
   },
+  /** One page of titles (newest first) with all their matching files. */
+  catalogTitles: (f: { search?: string; confidence?: string; kind?: Kind; replica?: string }, limit: number, offset: number) => {
+    const q = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (f.kind) q.set("kind", f.kind);
+    if (f.search) q.set("search", f.search);
+    if (f.confidence) q.set("confidence", f.confidence);
+    if (f.replica) q.set("replica", f.replica);
+    return req<{ files: CatalogRow[]; total: number }>("GET", `/catalog/titles?${q}`);
+  },
   review: (id: number, confirm: boolean, sha256?: string) => req("POST", `/catalog/${id}/review`, { confirm, sha256 }),
   reidentifyCatalog: (id: number) => req<{ updated: boolean }>("POST", `/catalog/${id}/reidentify`),
   catalogEvents: (catalogFileId?: number, limit = 50) => {
