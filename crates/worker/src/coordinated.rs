@@ -921,15 +921,24 @@ fn spawn_heartbeats(
             *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);
             control.cancel();
         };
+        let mut first_beat = true;
         loop {
             // Wake up for the next heartbeat, or early enough to stop safely.
+            // Send the first heartbeat sooner so the coordinator learns the
+            // resolved title and upload speed promptly even on small files.
+            let wait = if first_beat {
+                interval.min(Duration::from_secs(10))
+            } else {
+                interval
+            };
             let until_unsafe = deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .saturating_sub(margin);
             tokio::select! {
-                _ = tokio::time::sleep(interval.min(until_unsafe)) => {}
+                _ = tokio::time::sleep(wait.min(until_unsafe)) => {}
                 _ = stop.cancelled() => { control.cancel(); return; }
             }
+            first_beat = false;
             let sent = std::time::Instant::now();
             let remaining = deadline
                 .saturating_duration_since(sent)

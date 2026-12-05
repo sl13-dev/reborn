@@ -573,3 +573,55 @@ fn worker_version_follows_updates() {
         .unwrap();
     assert_eq!(version(&s), "0.1.11");
 }
+
+/// Fast small files that complete before the first heartbeat still record
+/// their upload speed and carry it over while the worker starts the next job,
+/// without inflating speed when idle or stuck.
+#[test]
+fn small_file_speed_carries_over_without_inflating_idle_or_stuck() {
+    let s = store();
+    let w = worker(&s, "fast");
+    s.set_worker_nick(&w, Some("fast")).unwrap();
+    s.import_links("https://h.example/small1\nhttps://h.example/small2", 0, T0)
+        .unwrap();
+
+    // Job 1 finishes in 15s (600 MB => 40 MB/s) without ever sending a heartbeat.
+    let a1 = claim(&s, &w, T0);
+    complete(
+        &s,
+        &w,
+        &a1,
+        &[("ep1.mkv", 600_000_000)],
+        600_000_000,
+        T0 + 15,
+    );
+
+    // While idle (no active job), reported speed must be 0.
+    let idle = s.community(T0 + 16, OFFLINE).unwrap().view(&w);
+    assert_eq!(idle.upload_bytes_per_sec, 0);
+    assert_eq!(idle.online[0].upload_bytes_per_sec, 0);
+
+    // Immediately claims job 2: before its first heartbeat, carried-over speed applies.
+    let a2 = claim(&s, &w, T0 + 16);
+    let carried = s.community(T0 + 20, OFFLINE).unwrap().view(&w);
+    assert_eq!(carried.upload_bytes_per_sec, 40_000_000);
+    assert_eq!(carried.online[0].upload_bytes_per_sec, 40_000_000);
+
+    // If job 2 goes stale past 3 * heartbeat_secs (90s) without a heartbeat, speed drops to 0.
+    let stale = s.community(T0 + 16 + 91, OFFLINE).unwrap().view(&w);
+    assert_eq!(stale.upload_bytes_per_sec, 0);
+    assert_eq!(stale.online[0].upload_bytes_per_sec, 0);
+
+    // Once job 2 sends a real heartbeat, its live speed takes precedence.
+    beat(
+        &s,
+        &w,
+        &a2,
+        progress(1_000_000_000, 200_000_000, 200_000_000),
+        Some("ep2.mkv"),
+        T0 + 26,
+    );
+    let live = s.community(T0 + 26, OFFLINE).unwrap().view(&w);
+    assert_eq!(live.upload_bytes_per_sec, 20_000_000);
+    assert_eq!(live.online[0].upload_bytes_per_sec, 20_000_000);
+}
