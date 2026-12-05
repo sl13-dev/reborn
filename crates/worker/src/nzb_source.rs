@@ -78,7 +78,6 @@ pub struct NzbByteSource {
     segments: Arc<Vec<Segment>>,
     size: u64,
     name: String,
-    yenc_name: String,
     /// Decoded size of the first part: every part but the last has this size
     /// in practice, which lets `open(offset)` start at the right segment.
     part_len: u64,
@@ -140,7 +139,6 @@ impl NzbByteSource {
             segments: Arc::new(segments),
             size,
             name: name.clone(),
-            yenc_name: part.name,
             part_len: part.data.len() as u64,
             fetch: NzbFetch::default(),
         };
@@ -241,7 +239,6 @@ impl ByteSource for NzbByteSource {
             check_file_crc: start == 0,
             requested_offset: offset,
             size: self.size,
-            yenc_name: self.yenc_name.clone(),
             crc: Hasher::new(),
             expected_crc: None,
             pending: None,
@@ -269,9 +266,10 @@ impl ByteSource for NzbByteSource {
                     .checked_add(part.data.len() as u64)
                     .ok_or(SourceError::Changed)?;
                 let is_last = state.index + 1 == state.total;
+                // Do not compare `part.name`: strong per-article obfuscation
+                // assigns a different random yEnc `name=` to every segment.
                 if part.offset != state.expected_offset
                     || part.file_size != state.size
-                    || part.name != state.yenc_name
                     || part.data.is_empty()
                     || end > state.size
                     || is_last != (end == state.size)
@@ -333,7 +331,6 @@ struct State {
     check_file_crc: bool,
     requested_offset: u64,
     size: u64,
-    yenc_name: String,
     crc: Hasher,
     expected_crc: Option<u32>,
     pending: Option<Bytes>,
@@ -955,5 +952,77 @@ mod tests {
             result.nzb.files[0].segments[0].message_id,
             file.segments[0].message_id
         );
+    }
+
+    #[tokio::test]
+    async fn reads_nzb_with_per_article_obfuscated_yenc_names() {
+        let server = MockNntp::start(MockNntpConfig::default()).await;
+        let config = NntpConfig::new("127.0.0.1", server.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        let data: Vec<u8> = (0..45_000u32).map(|i| (i * 17 % 251) as u8).collect();
+        let group = vec!["alt.binaries.test".to_string()];
+        let mut connection = NntpConnection::connect(&config).await.unwrap();
+        let mut segments = Vec::new();
+        const PART: usize = 10_000;
+        let parts = data.len().div_ceil(PART);
+        for (i, chunk) in data.chunks(PART).enumerate() {
+            let id = format!("obf-{i}@mock.example");
+            let yenc_name = format!("rand_{i:04}.bin");
+            let mut body = Vec::new();
+            reborn_yenc::encode_part(
+                chunk,
+                &reborn_yenc::PartHeader {
+                    name: &yenc_name,
+                    part: i as u32 + 1,
+                    total: parts as u32,
+                    file_size: data.len() as u64,
+                    offset: (i * PART) as u64,
+                    file_crc32: (i + 1 == parts).then(|| crc32fast::hash(&data)),
+                    line_len: 128,
+                },
+                &mut body,
+            )
+            .unwrap();
+            segments.push(Segment {
+                number: i as u32 + 1,
+                bytes: body.len() as u64,
+                message_id: id.clone(),
+            });
+            let article =
+                Article::new("poster@mock.example", &group, &yenc_name, &id, body).unwrap();
+            connection.post(&article).await.unwrap();
+        }
+        connection.quit().await;
+        let file = NzbFile {
+            poster: "poster@mock.example".into(),
+            date: 1,
+            subject: "\"obfuscated.mkv\" yEnc".into(),
+            groups: group,
+            segments,
+        };
+        let (source, size, name) = NzbByteSource::inspect(config, file).await.unwrap();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(name, "obfuscated.mkv");
+
+        let full: Vec<Bytes> = source
+            .open(0)
+            .await
+            .unwrap()
+            .stream
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(full.concat(), data);
+
+        let mid = 23_456usize;
+        let ranged: Vec<Bytes> = source
+            .open(mid as u64)
+            .await
+            .unwrap()
+            .stream
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(ranged.concat(), data[mid..]);
     }
 }

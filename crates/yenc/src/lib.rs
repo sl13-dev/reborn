@@ -198,8 +198,7 @@ fn hex32(line: &str, key: &str) -> Option<u32> {
 }
 
 /// Decodes an article body produced by [`encode_part`] or any conforming
-/// yEnc encoder. `body` must already be dot-unstuffed by the NNTP layer
-/// (a leading `..` is nevertheless tolerated and treated as `.`).
+/// yEnc encoder. `body` must already be dot-unstuffed by the NNTP layer.
 /// Verifies the part CRC32 and size when present.
 pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
     decode_part_inner(body, false)
@@ -255,7 +254,6 @@ fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, Y
         if l.starts_with(b"=yend") {
             break String::from_utf8_lossy(l).into_owned();
         }
-        let l = if l.starts_with(b"..") { &l[1..] } else { l };
         let mut it = l.iter();
         while let Some(&c) = it.next() {
             if c == b'=' {
@@ -423,12 +421,14 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_dot_stuffed_lines() {
-        // Byte 4 encodes to '.', which we escape at line start, but a foreign
-        // encoder may not: simulate a dot-stuffed line "..".
-        let body = b"=ybegin line=128 size=1 name=d\r\n..\r\n=yend size=1\r\n";
+    fn preserves_leading_double_dots_in_unstuffed_body() {
+        // The NNTP layer already undoes dot-stuffing. An encoder that does not
+        // escape '.' at column 0 encodes two consecutive 0x04 bytes as "..";
+        // yEnc decoding must preserve both bytes instead of stripping one dot.
+        let body = b"=ybegin line=128 size=2 name=d\r\n..\r\n=yend size=2\r\n";
         let d = decode_part(body).unwrap();
-        assert_eq!(d.data, vec![b'.'.wrapping_sub(42)]);
+        let dot_byte = b'.'.wrapping_sub(42);
+        assert_eq!(d.data, vec![dot_byte, dot_byte]);
     }
 
     #[test]

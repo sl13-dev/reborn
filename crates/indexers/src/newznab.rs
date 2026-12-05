@@ -230,8 +230,13 @@ fn check_error(name: &str, body: &[u8]) -> Result<(), IndexerError> {
     let mut buf = Vec::new();
     loop {
         match r.read_event_into(&mut buf) {
-            Ok(Event::DocType(_)) => {
-                return Err(IndexerError::Invalid(name.into(), "DTD not allowed".into()));
+            Ok(Event::DocType(d)) => {
+                // Allow standard external NZB 1.1 DOCTYPE declarations while
+                // still blocking internal subsets and custom ENTITY definitions.
+                let raw = d.xml10_content();
+                if raw.contains('[') || raw.to_ascii_uppercase().contains("ENTITY") {
+                    return Err(IndexerError::Invalid(name.into(), "DTD not allowed".into()));
+                }
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 if e.local_name().as_ref() == "error" {

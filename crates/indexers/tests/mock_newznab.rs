@@ -22,6 +22,12 @@ struct St {
 }
 
 const NZB: &str = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;holiday.mkv&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="1030000" number="1">x@y</segment></segments></file></nzb>"#;
+const NZB_WITH_DOCTYPE: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+    "<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\">\n",
+    "<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"p\" date=\"1\" subject=\"&quot;holiday.mkv&quot; yEnc (1/1)\"><groups><group>alt.binaries.test</group></groups><segments><segment bytes=\"1030000\" number=\"1\">x@y</segment></segments></file></nzb>",
+);
+const NZB_HOSTILE_DTD: &str = r#"<?xml version="1.0"?><!DOCTYPE nzb [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="&xxe;" date="1" subject="s"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="1" number="1">x@y</segment></segments></file></nzb>"#;
 
 async fn api(State(st): State<Arc<St>>, Query(q): Query<HashMap<String, String>>) -> Response {
     st.hits.fetch_add(1, Ordering::SeqCst);
@@ -48,7 +54,11 @@ async fn api(State(st): State<Arc<St>>, Query(q): Query<HashMap<String, String>>
             )
             .into_response()
         }
-        Some("get") => NZB.into_response(),
+        Some("get") => match q.get("id").map(String::as_str) {
+            Some("doctype") => NZB_WITH_DOCTYPE.into_response(),
+            Some("xxe") => NZB_HOSTILE_DTD.into_response(),
+            _ => NZB.into_response(),
+        },
         _ => (StatusCode::BAD_REQUEST, "bad").into_response(),
     }
 }
@@ -158,4 +168,31 @@ async fn strict_policy_and_secret_handling() {
     ));
     let j = serde_json::to_string(&cfg(&base, KEY, 10)).unwrap();
     assert!(!j.contains(KEY), "API key is never serialized");
+}
+
+#[tokio::test]
+async fn fetch_nzb_accepts_standard_doctype_and_rejects_entity_dtd() {
+    let (base, _) = start().await;
+    let c = NewznabClient::new(cfg(&base, KEY, 10), NetPolicy::LOCAL_TESTING).unwrap();
+    let standard = Candidate {
+        indexer: "mock".into(),
+        title: "Standard".into(),
+        guid: "doctype".into(),
+        size: Some(1_030_000),
+        category: Some("2000".into()),
+        pub_date: None,
+        nzb_url: Some(format!("{base}/api?t=get&id=doctype&apikey={KEY}")),
+    };
+    let nzb = c.fetch_nzb(&standard).await.unwrap();
+    assert_eq!(nzb.files.len(), 1);
+
+    let hostile = Candidate {
+        guid: "xxe".into(),
+        nzb_url: Some(format!("{base}/api?t=get&id=xxe&apikey={KEY}")),
+        ..standard
+    };
+    assert!(matches!(
+        c.fetch_nzb(&hostile).await,
+        Err(IndexerError::Invalid(..))
+    ));
 }
