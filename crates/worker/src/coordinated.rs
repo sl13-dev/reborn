@@ -645,7 +645,7 @@ pub async fn run_loop(
             *c.lock().await = Some(Arc::clone(&observer));
         }
         let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
-        let hb = spawn_heartbeats(
+        let hb = AbortOnDrop(spawn_heartbeats(
             Arc::clone(&client),
             a.clone(),
             Arc::clone(&observer),
@@ -654,7 +654,7 @@ pub async fn run_loop(
             timing,
             stop.clone(),
             Arc::clone(&ctx.status),
-        );
+        ));
         if ctx.config.par2.is_enabled() && !claim.accepts_par2_companions {
             tracing::info!(
                 job = %a.job_id,
@@ -681,14 +681,11 @@ pub async fn run_loop(
                 Some(dup_checker),
             )
             .await;
-        hb.abort();
-        ctx.status.set_lease(None);
-        if let Some(c) = &current {
-            *c.lock().await = None;
-        }
         let reason = *stop_reason.lock().unwrap();
         match result {
             Ok(r) => {
+                // Keep heartbeats running until completion is acknowledged so
+                // transient 503/network retries cannot let the lease expire.
                 let req = proto::CompleteRequest {
                     assignment_id: a.assignment_id.clone(),
                     lease_token: a.lease_token.clone(),
@@ -758,12 +755,25 @@ pub async fn run_loop(
                         }
                     }
                 }
+                drop(hb);
+                ctx.status.set_lease(None);
+                if let Some(c) = &current {
+                    *c.lock().await = None;
+                }
                 if !sent {
                     tracing::warn!(nzb = %r.nzb_path.display(), "result kept locally; coordinator did not accept it");
                 }
             }
             Err(e) => {
-                let retryable = !e.is_account_problem() && !e.is_permanent();
+                drop(hb);
+                ctx.status.set_lease(None);
+                if let Some(c) = &current {
+                    *c.lock().await = None;
+                }
+                // Account/credential issues belong to this worker, not to the
+                // shared job: release it as retryable so another healthy
+                // worker can pick it up while this worker pauses itself.
+                let retryable = !e.is_permanent();
                 if reason.is_none() {
                     let _ = client
                         .fail(&proto::FailRequest {

@@ -585,6 +585,11 @@ impl WorkerContext {
             loop {
                 let mut inputs = Vec::with_capacity(count);
                 for (i, f) in resolved.files.iter().enumerate() {
+                    if sizes[i].is_none()
+                        && let LinkSource::AllDebrid(provider) = &source
+                    {
+                        sizes[i] = server_size(provider, &resolved, i).await;
+                    }
                     let size = sizes[i].ok_or_else(|| WorkerError::Other(format!("size of '{}' unknown", f.name)))?;
                     let src = source.open(&resolved, i).await?;
                     inputs.push(FileInput {

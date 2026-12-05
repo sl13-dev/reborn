@@ -401,3 +401,163 @@ async fn placeholder_name_is_replaced_by_the_real_one() {
     );
     assert_eq!(m.unlock_count("https://h.example/e"), 0);
 }
+
+/// Minimal local HTTP/1.1 stub for testing endpoint-specific responses without
+/// adding new dev-dependencies.
+async fn start_stub(handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = std::sync::Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let h = std::sync::Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = h(path);
+                let reason = match status {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let extra = if status == 429 {
+                    "Retry-After: 2\r\n"
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn confirm_by_unlock_and_redirector_preserve_transient_and_account_errors() {
+    // 1. infos reports LINK_DOWN, unlock gets 429 -> must return RateLimited, not Unavailable.
+    let base_429 = start_stub(|path| match path {
+        "/v4/link/infos" => (
+            200,
+            json!({"status":"success","data":{"infos":[{"link":"https://h.example/x","error":{"code":"LINK_DOWN","message":"down"}}]}}).to_string(),
+        ),
+        "/v4/link/unlock" => (429, String::new()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let mut cfg = AllDebridConfig::new(Secret::new(MOCK_API_KEY));
+    cfg.base_url = base_429;
+    cfg.policy = NetPolicy::LOCAL_TESTING;
+    let p = AllDebridProvider::new(cfg).unwrap();
+    let e = p.resolve("https://h.example/x").await.unwrap_err();
+    assert!(
+        matches!(e, SourceError::RateLimited { .. }) && e.is_transient(),
+        "{e:?}"
+    );
+
+    // 2. infos reports LINK_DOWN, unlock returns AUTH_BLOCKED -> must return AccountRestricted.
+    let base_blocked = start_stub(|path| match path {
+        "/v4/link/infos" => (
+            200,
+            json!({"status":"success","data":{"infos":[{"link":"https://h.example/x","error":{"code":"LINK_DOWN","message":"down"}}]}}).to_string(),
+        ),
+        "/v4/link/unlock" => (
+            200,
+            json!({"status":"error","error":{"code":"AUTH_BLOCKED","message":"confirm ip"}}).to_string(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+    let mut cfg = AllDebridConfig::new(Secret::new(MOCK_API_KEY));
+    cfg.base_url = base_blocked;
+    cfg.policy = NetPolicy::LOCAL_TESTING;
+    let p = AllDebridProvider::new(cfg).unwrap();
+    let e = p.resolve("https://h.example/x").await.unwrap_err();
+    assert!(
+        matches!(e, SourceError::AccountRestricted(_)) && e.is_account_problem(),
+        "{e:?}"
+    );
+
+    // 3. infos reports LINK_HOST_NOT_SUPPORTED, redirector gets 429 -> must return RateLimited.
+    let base_redir = start_stub(|path| match path {
+        "/v4/link/infos" => (
+            200,
+            json!({"status":"success","data":{"infos":[{"link":"https://folder.example/x","error":{"code":"LINK_HOST_NOT_SUPPORTED","message":"no"}}]}}).to_string(),
+        ),
+        "/v4/link/redirector" => (429, String::new()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let mut cfg = AllDebridConfig::new(Secret::new(MOCK_API_KEY));
+    cfg.base_url = base_redir;
+    cfg.policy = NetPolicy::LOCAL_TESTING;
+    let p = AllDebridProvider::new(cfg).unwrap();
+    let e = p.resolve("https://folder.example/x").await.unwrap_err();
+    assert!(
+        matches!(e, SourceError::RateLimited { .. }) && e.is_transient(),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_infos_size_falls_back_to_unlock_and_http_headers() {
+    let origin = HttpOrigin::start().await;
+    let dl_url = origin.add("movie.mkv", FileSpec::new(12_345, 9));
+
+    // Case 1: infos omits size, unlock provides filesize.
+    let url_for_unlock = dl_url.clone();
+    let base1 = start_stub(move |path| match path {
+        "/v4/link/infos" => (
+            200,
+            json!({"status":"success","data":{"infos":[{"link":"https://h.example/m1","filename":"movie.mkv"}]}}).to_string(),
+        ),
+        "/v4/link/unlock" => (
+            200,
+            json!({"status":"success","data":{"link":url_for_unlock,"filename":"movie.mkv","filesize":12345}}).to_string(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+    let mut cfg = AllDebridConfig::new(Secret::new(MOCK_API_KEY));
+    cfg.base_url = base1;
+    cfg.policy = NetPolicy::LOCAL_TESTING;
+    let p = AllDebridProvider::new(cfg).unwrap();
+    let r = p.resolve("https://h.example/m1").await.unwrap();
+    assert_eq!(r.files[0].name, "movie.mkv");
+    assert_eq!(r.files[0].size, Some(12_345));
+
+    // Case 2: both infos and unlock omit size -> falls back to HTTP Content-Length.
+    let url_for_http = dl_url.clone();
+    let base2 = start_stub(move |path| match path {
+        "/v4/link/infos" => (
+            200,
+            json!({"status":"success","data":{"infos":[{"link":"https://h.example/m2","filename":"movie.mkv"}]}}).to_string(),
+        ),
+        "/v4/link/unlock" => (
+            200,
+            json!({"status":"success","data":{"link":url_for_http,"filename":"movie.mkv"}}).to_string(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+    let mut cfg = AllDebridConfig::new(Secret::new(MOCK_API_KEY));
+    cfg.base_url = base2;
+    cfg.policy = NetPolicy::LOCAL_TESTING;
+    let p = AllDebridProvider::new(cfg).unwrap();
+    let r = p.resolve("https://h.example/m2").await.unwrap();
+    assert_eq!(r.files[0].name, "movie.mkv");
+    assert_eq!(r.files[0].size, Some(12_345));
+}
