@@ -26,6 +26,7 @@ use crate::checkpoint::{
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
 use crate::naming;
+use crate::pool::PostPool;
 use crate::split::{ConnectionSplit, LimitPermit};
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
@@ -91,9 +92,18 @@ impl Default for EngineConfig {
 
 impl EngineConfig {
     /// Budget permits (KiB) one in-flight segment costs.
+    ///
+    /// Queued segments hold only their raw bytes; once a poster encodes a
+    /// segment into a yEnc article it drops the raw buffer immediately, and
+    /// dot-safe articles stream straight to the socket without a second wire
+    /// copy. Charging ~1.25× the segment size covers typical yEnc expansion
+    /// plus transient encoding headroom while keeping high connection counts
+    /// fed under the default 64 MiB budget.
     fn segment_cost_kib(&self) -> u32 {
         let seg = self.segment_size as usize;
-        (((seg + reborn_yenc::encoded_len_bound(seg, self.line_len)) / 1024) + 1) as u32
+        let line_len = self.line_len.max(1);
+        let encoded_est = seg + seg / 4 + (seg / line_len + 1) * 2 + 1024;
+        ((encoded_est / 1024) + 1) as u32
     }
 
     pub fn validate(&self) -> Result<(), TransferError> {
@@ -214,6 +224,8 @@ pub struct Engine {
     pub accounts: Vec<PostAccount>,
     pub store: CheckpointStore,
     pub limits: Arc<Limits>,
+    pool: Arc<PostPool>,
+    owns_pool: bool,
 }
 
 /// How a file is posted: a data file from a source, or an in-memory PAR2
@@ -281,7 +293,10 @@ struct Ctx {
     cfg: EngineConfig,
     /// Upload accounts; poster `i` uses `accounts[poster_accounts[i]]`.
     accounts: Vec<NntpConfig>,
+    account_limits: Vec<usize>,
     poster_accounts: Vec<usize>,
+    pool: Arc<PostPool>,
+    use_pool: bool,
     store: CheckpointStore,
     limits: Arc<Limits>,
     control: TransferControl,
@@ -389,7 +404,31 @@ impl Engine {
             accounts,
             store,
             limits,
+            pool: Arc::new(PostPool::new()),
+            owns_pool: true,
         })
+    }
+
+    /// Reuses an externally managed [`PostPool`] across jobs instead of
+    /// draining connections when [`crate::transfer_job`] finishes.
+    pub fn with_pool(mut self, pool: Arc<PostPool>) -> Self {
+        self.pool = pool;
+        self.owns_pool = false;
+        self
+    }
+
+    /// Returns the posting connection pool used by this engine.
+    pub fn pool(&self) -> &Arc<PostPool> {
+        &self.pool
+    }
+
+    /// Closes all idle NNTP connections held in this engine's pool with `QUIT`.
+    pub async fn close_idle_connections(&self) {
+        self.pool.drain().await;
+    }
+
+    pub(crate) fn owns_pool(&self) -> bool {
+        self.owns_pool
     }
 
     /// Transfers (or resumes) one file. Idempotent: a completed file returns
@@ -845,10 +884,14 @@ impl Engine {
             cfg.split = None;
         }
 
+        let use_pool = cfg.split.is_none();
         let ctx = Arc::new(Ctx {
             cfg,
             accounts: self.accounts.iter().map(|a| a.nntp.clone()).collect(),
+            account_limits: self.accounts.iter().map(|a| a.connections).collect(),
             poster_accounts: poster_accounts(&self.accounts),
+            pool: Arc::clone(&self.pool),
+            use_pool,
             store: self.store.clone(),
             limits: Arc::clone(&self.limits),
             control: control.clone(),
@@ -926,21 +969,36 @@ impl Engine {
             })
         };
         let poster_count = ctx.cfg.nntp_connections.min(total as usize).max(1);
+        let mut cold_starts = 0u32;
         let posters: Vec<_> = (0..poster_count)
             .map(|i| {
                 let ctx = Arc::clone(&ctx);
                 let rx = Arc::clone(&job_rx);
                 let ev_tx = ev_tx.clone();
-                // Staggered start: dozens of simultaneous TLS handshakes and
-                // logins look like a flood to some providers.
-                let stagger = POSTER_STAGGER * i as u32;
+                let account = ctx.poster_accounts.get(i).copied().unwrap_or(0);
+                // Take any already-authenticated pooled connection upfront so
+                // warm sockets start posting immediately without stagger; only
+                // cold connects are staggered to avoid login floods.
+                let pre_conn = if ctx.use_pool {
+                    ctx.pool.take(&ctx.accounts[account])
+                } else {
+                    None
+                };
+                let stagger = if pre_conn.is_some() {
+                    Duration::ZERO
+                } else {
+                    let s = POSTER_STAGGER * cold_starts;
+                    cold_starts += 1;
+                    s
+                };
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = tokio::time::sleep(stagger) => {}
-                        _ = ctx.stop.cancelled() => return,
+                    if !stagger.is_zero() {
+                        tokio::select! {
+                            _ = tokio::time::sleep(stagger) => {}
+                            _ = ctx.stop.cancelled() => return,
+                        }
                     }
-                    let account = ctx.poster_accounts.get(i).copied().unwrap_or(0);
-                    if let Err(e) = post_loop(&ctx, account, rx, ev_tx.clone()).await {
+                    if let Err(e) = post_loop(&ctx, account, pre_conn, rx, ev_tx.clone()).await {
                         let _ = ev_tx.send(Event::Fatal(e));
                         ctx.stop.cancel();
                     }
@@ -1702,7 +1760,7 @@ fn build_article(ctx: &Ctx, job: &SegJob) -> Result<Article, TransferError> {
             ),
         ),
     };
-    Article::new(poster, &ctx.groups, &subject, &job.message_id, body)
+    Article::new_dot_safe(poster, &ctx.groups, &subject, &job.message_id, body)
         .map_err(|e| TransferError::Config(e.to_string()))
 }
 
@@ -1743,10 +1801,13 @@ const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
 async fn post_loop(
     ctx: &Ctx,
     account: usize,
+    pre_conn: Option<NntpConnection>,
     jobs: Arc<AsyncMutex<mpsc::Receiver<SegJob>>>,
     ev_tx: mpsc::UnboundedSender<Event>,
 ) -> Result<(), TransferError> {
-    let mut conn: Option<(NntpConnection, OpenConn)> = None;
+    let mut reused_untested = pre_conn.is_some();
+    let mut conn: Option<(NntpConnection, OpenConn)> =
+        pre_conn.map(|c| (c, OpenConn::new(&ctx.progress, None)));
     let result = async {
         loop {
             // With a connection split, only `split.upload` posters may hold a
@@ -1779,9 +1840,22 @@ async fn post_loop(
                 split.record_starved(waited.elapsed());
             }
             let article = build_article(ctx, &job)?;
+            let SegJob {
+                idx,
+                data,
+                message_id,
+                needs_stat,
+                snapshot,
+                _permit,
+                ..
+            } = job;
+            let raw_len = data.len() as u64;
+            // Release raw segment bytes immediately after yEnc encoding so only
+            // the encoded article stays in RAM while uploading over the socket.
+            drop(data);
             let size = article.size();
             let mut attempt = 0u32;
-            let mut check_first = job.needs_stat;
+            let mut check_first = needs_stat;
             loop {
                 // Never start a new POST once stopped (cancel / lease lost).
                 if ctx.stop.is_cancelled() {
@@ -1798,7 +1872,10 @@ async fn post_loop(
                         }),
                     };
                     match NntpConnection::connect(&ctx.accounts[account]).await {
-                        Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress, token))),
+                        Ok(c) => {
+                            reused_untested = false;
+                            conn = Some((c, OpenConn::new(&ctx.progress, token)));
+                        }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e)
                             if e.is_connection_limit()
@@ -1828,12 +1905,27 @@ async fn post_loop(
                 }
                 let c = &mut conn.as_mut().expect("connected").0;
                 if check_first {
-                    match c.stat(&job.message_id).await {
-                        Ok(true) => break,
-                        Ok(false) => check_first = false,
+                    match c.stat(&message_id).await {
+                        Ok(true) => {
+                            reused_untested = false;
+                            break;
+                        }
+                        Ok(false) => {
+                            reused_untested = false;
+                            check_first = false;
+                        }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
+                        Err(e)
+                            if reused_untested && e.is_transient() && !e.is_connection_limit() =>
+                        {
+                            tracing::debug!(error = %e, "pooled NNTP connection closed while idle; reconnecting");
+                            conn = None;
+                            reused_untested = false;
+                            continue;
+                        }
                         Err(e) => {
                             conn = None;
+                            reused_untested = false;
                             attempt += 1;
                             if attempt >= ctx.cfg.max_post_attempts {
                                 return Err(e.into());
@@ -1851,8 +1943,28 @@ async fn post_loop(
                     return Ok(());
                 }
                 match c.post(&article).await {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        reused_untested = false;
+                        break;
+                    }
+                    Err(e)
+                        if reused_untested
+                            && e.is_transient()
+                            && !matches!(e, NntpError::AmbiguousPost)
+                            && !e.is_connection_limit() =>
+                    {
+                        // Server closed an idle pooled socket before accepting
+                        // POST: reconnect transparently without burning a retry.
+                        tracing::debug!(
+                            segment = idx + 1,
+                            error = %e,
+                            "pooled NNTP connection closed while idle; reconnecting"
+                        );
+                        conn = None;
+                        reused_untested = false;
+                    }
                     Err(e) if is_duplicate_rejection(&e) => {
+                        reused_untested = false;
                         // Looks like "Message-ID already exists": confirm with
                         // STAT before counting the segment as published.
                         check_first = true;
@@ -1865,8 +1977,9 @@ async fn post_loop(
                         ctx.backoff(attempt).await;
                     }
                     Err(NntpError::AmbiguousPost) => {
+                        reused_untested = false;
                         tracing::warn!(
-                            segment = job.idx + 1,
+                            segment = idx + 1,
                             "post outcome unknown; will reconcile with STAT"
                         );
                         conn = None;
@@ -1880,7 +1993,8 @@ async fn post_loop(
                     }
                     Err(e) if e.is_account_problem() => return Err(e.into()),
                     Err(e) if e.is_transient() => {
-                        tracing::warn!(segment = job.idx + 1, error = %e, "post failed, retrying");
+                        reused_untested = false;
+                        tracing::warn!(segment = idx + 1, error = %e, "post failed, retrying");
                         conn = None;
                         attempt += 1;
                         ctx.progress.post_retries.fetch_add(1, Ordering::Relaxed);
@@ -1902,22 +2016,32 @@ async fn post_loop(
                 sink.bytes_uploaded.fetch_add(size, Ordering::Relaxed);
             }
             let id = ctx.file_id.clone();
-            let idx = job.idx;
             ctx.store
                 .run(move |s| s.confirm_segment(&id, idx, size))
                 .await?;
             let _ = ev_tx.send(Event::Confirmed {
                 idx,
-                len: job.data.len() as u64,
-                snapshot: job.snapshot.clone(),
+                len: raw_len,
+                snapshot,
                 posted: true,
             });
-            drop(job); // releases the memory budget
+            drop(article);
+            drop(_permit); // releases the memory budget
         }
     }
     .await;
-    if let Some((c, _open)) = conn {
-        c.quit().await;
+    if let Some((c, open)) = conn {
+        drop(open);
+        if result.is_ok() && ctx.use_pool && !ctx.stop.is_cancelled() && !ctx.control.is_paused() {
+            if let Some(excess) =
+                ctx.pool
+                    .put(&ctx.accounts[account], c, ctx.account_limits[account])
+            {
+                excess.quit().await;
+            }
+        } else {
+            c.quit().await;
+        }
     }
     result
 }

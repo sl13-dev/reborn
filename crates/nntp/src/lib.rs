@@ -234,6 +234,19 @@ pub struct NntpConnection {
     io_timeout: Duration,
     pub info: ServerInfo,
     max_body: usize,
+    /// Reusable wire buffer for non-dot-safe articles (never allocated for
+    /// dot-safe yEnc articles, which stream straight into `stream`).
+    post_buf: Vec<u8>,
+}
+
+async fn write_piece_timeout<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    piece: &[u8],
+    io_timeout: Duration,
+) -> std::io::Result<()> {
+    tokio::time::timeout(io_timeout, w.write_all(piece))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 
 #[derive(Debug)]
@@ -287,6 +300,7 @@ impl NntpConnection {
             io_timeout: Duration::from_secs(cfg.io_timeout_secs.max(1)),
             info: ServerInfo::default(),
             max_body: DEFAULT_MAX_BODY,
+            post_buf: Vec::new(),
         };
         let greet = conn.read_response().await?;
         match greet.code {
@@ -400,18 +414,35 @@ impl NntpConnection {
         // From here on, any I/O failure is ambiguous: the server may have
         // received and accepted the full article.
         let send = async {
-            // Build the whole dot-stuffed article first and hand it to the
-            // socket in one write, instead of one `write_all` per line
-            // (~5,600 per 700 KiB article).
-            let mut buf = Vec::with_capacity(article.size() as usize + 1024);
-            article.write_dot_stuffed(&mut buf).await?;
             // The timeout applies to each piece, not to the whole article: a
             // slow but moving upload (many connections sharing a thin link)
             // must not be mistaken for a dead connection.
-            for piece in buf.chunks(WRITE_PIECE) {
-                tokio::time::timeout(self.io_timeout, self.stream.write_all(piece))
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+            if article.is_dot_safe() {
+                debug_assert!(
+                    article::is_body_dot_safe(&article.body),
+                    "dot_safe article body was mutated to contain a leading dot"
+                );
+                // Fast path: stream headers + body + terminator directly into
+                // the 256 KiB BufStream write buffer with zero copies and zero
+                // per-article buffer allocation.
+                write_piece_timeout(&mut self.stream, article.header_block(), self.io_timeout)
+                    .await?;
+                for piece in article.body.chunks(WRITE_PIECE) {
+                    write_piece_timeout(&mut self.stream, piece, self.io_timeout).await?;
+                }
+                if !article.body.is_empty() && !article.body.ends_with(b"\r\n") {
+                    write_piece_timeout(&mut self.stream, b"\r\n", self.io_timeout).await?;
+                }
+                write_piece_timeout(&mut self.stream, b".\r\n", self.io_timeout).await?;
+            } else {
+                // Build the whole dot-stuffed article synchronously into a
+                // reusable per-connection buffer instead of per-article heap
+                // churn and one async write per line (~5,600 per 700 KiB).
+                self.post_buf.clear();
+                article.write_dot_stuffed_into(&mut self.post_buf);
+                for piece in self.post_buf.chunks(WRITE_PIECE) {
+                    write_piece_timeout(&mut self.stream, piece, self.io_timeout).await?;
+                }
             }
             tokio::time::timeout(self.io_timeout, self.stream.flush())
                 .await

@@ -31,6 +31,20 @@ pub async fn transfer_job(
     control: &TransferControl,
     progress: &[Arc<Progress>],
 ) -> Result<JobOutcome, TransferError> {
+    let result = transfer_job_inner(engine, job_id, files, control, progress).await;
+    if engine.owns_pool() || engine.cfg.split.is_some() {
+        engine.close_idle_connections().await;
+    }
+    result
+}
+
+async fn transfer_job_inner(
+    engine: &Engine,
+    job_id: &str,
+    files: Vec<FileInput>,
+    control: &TransferControl,
+    progress: &[Arc<Progress>],
+) -> Result<JobOutcome, TransferError> {
     if files.is_empty() {
         return Err(TransferError::Config("job has no files".into()));
     }
@@ -181,6 +195,11 @@ pub async fn transfer_job(
                     }
                 }
             }
+        }
+        if engine.cfg.split.is_some() {
+            // Release any PAR2 posting connections before the next file's
+            // shared-account NZB download opens sockets.
+            engine.close_idle_connections().await;
         }
         outcomes.push(outcome);
     }

@@ -74,6 +74,15 @@ pub fn encoded_len_bound(n: usize, line_len: usize) -> usize {
     n * 2 + (n / line_len + 1) * 3 + 1024
 }
 
+/// Realistic initial capacity for `encode_part`: typical binary payloads expand
+/// by ~3–4% (escaped bytes + CRLFs + headers). `Vec` still grows automatically
+/// if an adversarial payload escapes many bytes, avoiding 2× worst-case
+/// over-allocation on every segment.
+fn estimated_encoded_len(n: usize, line_len: usize) -> usize {
+    let line_len = line_len.max(1);
+    n + n / 16 + (n / line_len + 1) * 2 + 512
+}
+
 /// Encodes one part, appending the complete article body (headers, data,
 /// trailer, CRLF line endings) to `out`. Returns the CRC32 of `data`.
 pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result<u32, YencError> {
@@ -87,7 +96,7 @@ pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result
         h.line_len
     };
     let crc = crc32fast::hash(data);
-    out.reserve(encoded_len_bound(data.len(), line_len));
+    out.reserve(estimated_encoded_len(data.len(), line_len));
 
     let mut hdr = String::with_capacity(256);
     let _ = write!(
@@ -436,5 +445,30 @@ mod tests {
         let mut out = Vec::new();
         encode_part(&[], &hdr("e", 0), &mut out).unwrap();
         assert_eq!(decode_part(&out).unwrap().data, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn realistic_initial_capacity_and_all_escaped_roundtrip() {
+        // Typical binary payload does not over-allocate 2x.
+        let typical: Vec<u8> = (0..100_000usize)
+            .map(|i| (i.wrapping_mul(31)) as u8)
+            .collect();
+        let mut out = Vec::new();
+        encode_part(&typical, &hdr("t.bin", typical.len()), &mut out).unwrap();
+        assert!(
+            out.capacity() < encoded_len_bound(typical.len(), DEFAULT_LINE_LEN),
+            "expected < 2x worst-case allocation, got {}",
+            out.capacity()
+        );
+        assert_eq!(decode_part(&out).unwrap().data, typical);
+
+        // Adversarial 100%-escaped payload (214 + 42 == 0x00 mod 256) grows cleanly.
+        let all_escaped = vec![214u8; 4096];
+        let mut out2 = Vec::new();
+        encode_part(&all_escaped, &hdr("esc.bin", all_escaped.len()), &mut out2).unwrap();
+        assert_eq!(decode_part(&out2).unwrap().data, all_escaped);
+        // No line in encoded output ever begins with '.' (NNTP dot-safe).
+        assert_ne!(out2.first(), Some(&b'.'));
+        assert!(!out2.windows(2).any(|w| w == b"\n."));
     }
 }

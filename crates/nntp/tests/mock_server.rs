@@ -215,3 +215,57 @@ async fn accepted_but_lost_articles_are_missing_on_stat() {
     assert!(!c.stat("lost@reborn.invalid").await.unwrap());
     c.quit().await;
 }
+
+#[tokio::test]
+async fn post_dot_safe_and_stuffed_articles_roundtrip() {
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
+
+    // Large payload (> 256 KiB) spanning multiple WRITE_PIECE chunks, using the
+    // zero-copy dot-safe fast path.
+    let raw: Vec<u8> = (0..300_000usize)
+        .map(|i| (i.wrapping_mul(37)) as u8)
+        .collect();
+    let mut yenc_body = Vec::new();
+    reborn_yenc::encode_part(
+        &raw,
+        &reborn_yenc::PartHeader {
+            name: "big.bin",
+            part: 1,
+            total: 1,
+            file_size: raw.len() as u64,
+            offset: 0,
+            file_crc32: None,
+            line_len: 128,
+        },
+        &mut yenc_body,
+    )
+    .unwrap();
+    let dot_safe = Article::new_dot_safe(
+        "poster <p@reborn.invalid>",
+        &["alt.binaries.test".into()],
+        "big yEnc (1/1)",
+        "dotsafe@reborn.invalid",
+        yenc_body,
+    )
+    .unwrap();
+    c.post(&dot_safe).await.unwrap();
+
+    // Non-dot-safe article with leading dots on the same connection (reuses
+    // `post_buf` and exercises synchronous dot-stuffing).
+    let dotted = Article::new(
+        "poster <p@reborn.invalid>",
+        &["alt.binaries.test".into()],
+        "dotted",
+        "dotted@reborn.invalid",
+        b".first\r\nplain\r\n..second\r\n".to_vec(),
+    )
+    .unwrap();
+    c.post(&dotted).await.unwrap();
+
+    let got_yenc = c.body("dotsafe@reborn.invalid").await.unwrap();
+    assert_eq!(reborn_yenc::decode_part(&got_yenc).unwrap().data, raw);
+    let got_dotted = c.body("dotted@reborn.invalid").await.unwrap();
+    assert_eq!(got_dotted, b".first\r\nplain\r\n..second\r\n");
+    c.quit().await;
+}

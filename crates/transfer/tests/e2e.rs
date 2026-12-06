@@ -1348,3 +1348,228 @@ async fn par2_interrupted_during_volume_upload_and_before_commit_recovers_cleanl
         Par2SetState::Complete
     );
 }
+
+#[tokio::test]
+async fn reuses_connections_across_par2_and_multiple_files() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size_a = 650_000;
+    let size_b = 550_000;
+    origin.add("ep1.mkv", FileSpec::new(size_a, 101));
+    origin.add("ep2.mkv", FileSpec::new(size_b, 202));
+
+    let cfg = EngineConfig {
+        segment_size: SEG,
+        buffer_budget: 8 * 1024 * 1024,
+        nntp_connections: 4,
+        newsgroups: vec!["alt.binaries.test".into()],
+        backoff_base: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(20),
+        par2: Par2Config {
+            redundancy_percent: 10,
+            max_ram_bytes: 16 * 1024 * 1024,
+        },
+        ..Default::default()
+    };
+    let e = Engine::new(
+        cfg,
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let mut f1 = input(&origin, "ep1.mkv", size_a, "pool-f1");
+    let mut f2 = input(&origin, "ep2.mkv", size_b, "pool-f2");
+    f1.job_id = "job-pool".into();
+    f1.file_count = 2;
+    f2.job_id = "job-pool".into();
+    f2.file_index = 1;
+    f2.file_count = 2;
+
+    let out = transfer_job(
+        &e,
+        "job-pool",
+        vec![f1, f2],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default()), Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.par2_files.len() >= 4,
+        "expected multiple PAR2 volumes across both files, got {}",
+        out.par2_files.len()
+    );
+    // All files + PAR2 volumes share at most `nntp_connections` connections.
+    let opened = m.state.connections_total.load(Ordering::SeqCst);
+    assert!(
+        opened <= 4,
+        "expected <= 4 total NNTP connections across 2 files + {} PAR2 volumes, got {opened}",
+        out.par2_files.len()
+    );
+    // Owned pool is drained cleanly with QUIT before transfer_job returns.
+    assert_eq!(e.pool().idle_count(), 0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(m.state.connections_active.load(Ordering::SeqCst), 0);
+
+    // Reconstruct the two data files and verify integrity.
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(101, size_a).as_str())
+    );
+    assert_eq!(
+        out.files[1].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(202, size_b).as_str())
+    );
+}
+
+#[tokio::test]
+async fn shared_pool_reuses_across_jobs_and_recovers_stale_socket() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    origin.add("j1.bin", FileSpec::new(250_000, 11));
+    origin.add("j2.bin", FileSpec::new(250_000, 22));
+
+    let pool = Arc::new(PostPool::new());
+    let mut cfg = engine_cfg();
+    cfg.nntp_connections = 2;
+
+    let e1 = Engine::new(
+        cfg.clone(),
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap()
+    .with_pool(Arc::clone(&pool));
+    let mut f1 = input(&origin, "j1.bin", 250_000, "sp-f1");
+    f1.job_id = "sp-j1".into();
+    transfer_job(
+        &e1,
+        "sp-j1",
+        vec![f1],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(pool.idle_count() > 0, "shared pool stays warm after job 1");
+
+    let e2 = Engine::new(
+        cfg,
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap()
+    .with_pool(Arc::clone(&pool));
+    let mut f2 = input(&origin, "j2.bin", 250_000, "sp-f2");
+    f2.job_id = "sp-j2".into();
+    transfer_job(
+        &e2,
+        "sp-j2",
+        vec![f2],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(
+        m.state.connections_total.load(Ordering::SeqCst) <= 2,
+        "expected <= 2 total connections across two jobs, got {}",
+        m.state.connections_total.load(Ordering::SeqCst)
+    );
+    pool.drain().await;
+
+    // Now verify transparent recovery when a server drops an idle pooled socket
+    // before the next POST: `max_post_attempts = 1` must still succeed with 0
+    // recorded post_retries.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // Connection 1: greet + capabilities, then drop immediately (simulates
+        // server-side idle timeout while sitting in PostPool).
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut s = BufStream::new(sock);
+        s.write_all(b"200 ready\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        let mut line = String::new();
+        let _ = s.read_line(&mut line).await; // CAPABILITIES
+        s.write_all(b"101 caps\r\nPOST\r\n.\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        drop(s);
+
+        // Connection 2: healthy reconnect handles POST and QUIT.
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut s = BufStream::new(sock);
+        s.write_all(b"200 ready\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        loop {
+            line.clear();
+            if s.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            let cmd = line.trim().to_ascii_uppercase();
+            if cmd == "CAPABILITIES" {
+                s.write_all(b"101 caps\r\nPOST\r\n.\r\n").await.unwrap();
+            } else if cmd == "POST" {
+                s.write_all(b"340 send\r\n").await.unwrap();
+                s.flush().await.unwrap();
+                let mut raw = Vec::new();
+                loop {
+                    raw.clear();
+                    if s.read_until(b'\n', &mut raw).await.unwrap() == 0 {
+                        return;
+                    }
+                    if raw == b".\r\n" {
+                        break;
+                    }
+                }
+                s.write_all(b"240 ok\r\n").await.unwrap();
+            } else if cmd == "QUIT" {
+                s.write_all(b"205 bye\r\n").await.unwrap();
+                s.flush().await.unwrap();
+                break;
+            }
+            s.flush().await.unwrap();
+        }
+    });
+
+    let stale_nntp = NntpConfig::new("127.0.0.1", addr.port(), false);
+    let stale_conn = reborn_nntp::NntpConnection::connect(&stale_nntp)
+        .await
+        .unwrap();
+    // Wait briefly so the server finishes dropping connection 1.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let stale_pool = Arc::new(PostPool::new());
+    assert!(stale_pool.put(&stale_nntp, stale_conn, 1).is_none());
+
+    origin.add("small.bin", FileSpec::new(50_000, 33));
+    let mut stale_cfg = engine_cfg();
+    stale_cfg.nntp_connections = 1;
+    stale_cfg.max_post_attempts = 1;
+    let e_stale = Engine::new(
+        stale_cfg,
+        stale_nntp,
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap()
+    .with_pool(Arc::clone(&stale_pool));
+    let prog = Arc::new(Progress::default());
+    let mut f3 = input(&origin, "small.bin", 50_000, "stale-f1");
+    f3.job_id = "stale-j1".into();
+    transfer_job(
+        &e_stale,
+        "stale-j1",
+        vec![f3],
+        &TransferControl::new(),
+        std::slice::from_ref(&prog),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prog.snapshot().post_retries, 0);
+    stale_pool.drain().await;
+    srv.await.unwrap();
+}
