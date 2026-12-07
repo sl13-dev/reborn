@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowRight, CheckCircle2, Clapperboard, FilePlus2, Folde
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Field, Input, Notice, PasswordInput, Section, Sheet, Switch } from "../components/ui";
-import { formatBytes, pickPaths, renamer, type Candidate, type MediaKind, type RenameHistoryEntry, type RenameItem, type RenamerState, type RenameStatus, type ScanMode } from "../lib/ipc";
+import { formatBytes, isWeb, pickPaths, renamer, type Candidate, type MediaKind, type RenameHistoryEntry, type RenameItem, type RenamerState, type RenameStatus, type ScanMode } from "../lib/ipc";
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 
@@ -62,6 +62,7 @@ export default function MediaRenamer() {
   const problem = useProblem();
   const [st, setSt] = useState<RenamerState | null>(null);
   const [mode, setMode] = useState<ScanMode>("auto");
+  const [webPath, setWebPath] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [filter, setFilter] = useState<"all" | "ready" | "attention">("all");
   const [busy, setBusy] = useState<string | null>(null);
@@ -108,9 +109,8 @@ export default function MediaRenamer() {
     setSelected((s) => new Set([...s].filter((id) => items.some((i) => i.id === id))));
   }, [items]);
 
-  async function add(directory: boolean) {
-    const paths = await pickPaths(directory).catch(() => null);
-    if (!paths?.length) return;
+  async function scanPaths(paths: string[]) {
+    if (!paths.length) return;
     await run("scan", async () => {
       const s = await renamer.scan(paths, mode);
       // identify what was just added (and anything still unidentified)
@@ -122,6 +122,22 @@ export default function MediaRenamer() {
       }
       return s;
     });
+  }
+
+  async function add(directory: boolean) {
+    const paths = await pickPaths(directory).catch(() => null);
+    if (!paths?.length) return;
+    await scanPaths(paths);
+  }
+
+  async function addFromWebPath() {
+    const paths = webPath
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!paths.length) return;
+    await scanPaths(paths);
+    setWebPath("");
   }
 
   async function doRename(ids: number[]) {
@@ -172,12 +188,34 @@ export default function MediaRenamer() {
       {message && <Notice tone={message.tone}>{message.text}</Notice>}
 
       <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-card p-3 shadow-card">
-        <Button variant="secondary" icon={<FilePlus2 size={16} />} loading={busy === "scan"} disabled={!!busy} onClick={() => add(false)}>
-          {t("renamer.addFiles")}
-        </Button>
-        <Button variant="secondary" icon={<FolderPlus size={16} />} disabled={!!busy} onClick={() => add(true)}>
-          {t("renamer.addFolder")}
-        </Button>
+        {isWeb() ? (
+          <form
+            className="flex min-w-[240px] flex-1 items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void addFromWebPath();
+            }}
+          >
+            <Input
+              value={webPath}
+              onChange={(e) => setWebPath(e.target.value)}
+              placeholder={t("renamer.serverPathPlaceholder")}
+              disabled={!!busy}
+            />
+            <Button type="submit" variant="secondary" icon={<FolderPlus size={16} />} loading={busy === "scan"} disabled={!!busy || !webPath.trim()}>
+              {t("renamer.addFolder")}
+            </Button>
+          </form>
+        ) : (
+          <>
+            <Button variant="secondary" icon={<FilePlus2 size={16} />} loading={busy === "scan"} disabled={!!busy} onClick={() => add(false)}>
+              {t("renamer.addFiles")}
+            </Button>
+            <Button variant="secondary" icon={<FolderPlus size={16} />} disabled={!!busy} onClick={() => add(true)}>
+              {t("renamer.addFolder")}
+            </Button>
+          </>
+        )}
         <label className="flex items-center gap-2 text-[13px] text-muted">
           {t("renamer.mode.label")}
           <select

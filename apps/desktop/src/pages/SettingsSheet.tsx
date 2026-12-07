@@ -95,10 +95,10 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const kept = (list: AccountDraft[]) => list.map((a) => (a.draft.pass ? { ...a, kept: true, draft: { ...a.draft, pass: "" } } : a));
 
   function validateAccounts() {
-    const problem = accountsProblem(accounts, headless);
+    const problem = accountsProblem(accounts, headless, source === "usenet");
     if (!problem) return true;
     const incomplete = accounts.find((a) => a.role !== "checker" && draftMissing(a.draft, a.kept || headless));
-    setTab(problem === "accounts.needUpload" || incomplete ? "general" : "checker");
+    setTab(problem === "accounts.needUpload" || problem === "accounts.needDownload" || incomplete ? "general" : "checker");
     setMsg({ tone: "bad", text: t(problem) });
     return false;
   }
@@ -252,7 +252,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
         <div ref={refs.destination}>
           <Section title={t("accounts.title")} icon={<Server size={16} />}>
             <p className="text-xs text-muted">{t("accounts.text")}</p>
-            <UsenetAccounts value={accounts} onChange={setAccounts} onTest={(a) => test(a)} busy={busy} headless={headless} onRecheck={onRecheck} />
+            <UsenetAccounts value={accounts} onChange={setAccounts} onTest={(a) => test(a)} busy={busy} headless={headless} onRecheck={onRecheck} needDownload={source === "usenet"} />
           </Section>
         </div>
 

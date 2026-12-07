@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use reborn_core::Secret;
+use reborn_renamer::RenamerState;
 use reborn_worker::service::LocalService;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -111,7 +112,17 @@ fn validate_authority(value: &str) -> Result<String, String> {
     Ok(authority.as_str().to_ascii_lowercase())
 }
 
+#[derive(Clone)]
+struct WebState {
+    service: Arc<LocalService>,
+    renamer: Arc<RenamerState>,
+}
+
 fn app(service: Arc<LocalService>, auth: AuthState) -> Router {
+    let history_path = service.data_dir().join("media-renamer-history.jsonl");
+    let renamer = Arc::new(RenamerState::new(service.secrets(), history_path));
+    let state = WebState { service, renamer };
+
     let auth_routes = Router::new()
         .route("/api/session", get(auth::session))
         .route(
@@ -123,7 +134,7 @@ fn app(service: Arc<LocalService>, auth: AuthState) -> Router {
 
     Router::new()
         .route("/api/{command}", post(command))
-        .with_state(service)
+        .with_state(state)
         .merge(auth_routes)
         .fallback(static_asset)
         .layer(middleware::from_fn_with_state(
@@ -164,7 +175,7 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
 }
 
 async fn command(
-    State(service): State<Arc<LocalService>>,
+    State(WebState { service, renamer }): State<WebState>,
     Path(command): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
@@ -200,6 +211,29 @@ async fn command(
         "update_status" => call::<Empty, _, _, _>(args, |_| service.update_status()).await,
         "update_check" => call::<Empty, _, _, _>(args, |_| service.update_check()).await,
         "update_apply" => call::<Empty, _, _, _>(args, |_| service.update_apply()).await,
+        "mr_state" => call::<Empty, _, _, _>(args, |_| renamer.state()).await,
+        "mr_scan" => call::<MrScan, _, _, _>(args, |a| renamer.scan(a.paths, a.mode)).await,
+        "mr_clear" => call::<Empty, _, _, _>(args, |_| renamer.clear()).await,
+        "mr_remove" => call::<MrIds, _, _, _>(args, |a| renamer.remove(a.ids)).await,
+        "mr_identify" => call::<MrIds, _, _, _>(args, |a| renamer.identify(a.ids)).await,
+        "mr_search" => {
+            call::<MrSearch, _, _, _>(args, |a| renamer.search(a.id, a.kind, a.query, a.year)).await
+        }
+        "mr_choose" => {
+            call::<MrChoose, _, _, _>(args, |a| renamer.choose(a.ids, a.candidate)).await
+        }
+        "mr_set_episode" => {
+            call::<MrSetEpisode, _, _, _>(args, |a| renamer.set_episode(a.id, a.season, a.episodes))
+                .await
+        }
+        "mr_set_kind" => call::<MrSetKind, _, _, _>(args, |a| renamer.set_kind(a.id, a.kind)).await,
+        "mr_set_options" => {
+            call::<MrSetOptions, _, _, _>(args, |a| renamer.set_options(a.options)).await
+        }
+        "mr_rename" => call::<MrIds, _, _, _>(args, |a| renamer.rename(a.ids)).await,
+        "mr_undo" => call::<Empty, _, _, _>(args, |_| renamer.undo()).await,
+        "mr_history" => call::<MrHistory, _, _, _>(args, |a| renamer.history(a.limit)).await,
+        "mr_set_key" => call::<MrSetKey, _, _, _>(args, |a| renamer.set_key(a.kind, a.value)).await,
         _ => return Err(ApiError::bad_request("unknown command")),
     };
     result.map(Json)
@@ -236,6 +270,51 @@ struct Join {
     token: String,
     name: String,
     consent: bool,
+}
+#[derive(serde::Deserialize)]
+struct MrScan {
+    paths: Vec<String>,
+    mode: reborn_renamer::session::ScanMode,
+}
+#[derive(serde::Deserialize)]
+struct MrIds {
+    ids: Vec<u32>,
+}
+#[derive(serde::Deserialize)]
+struct MrSearch {
+    id: u32,
+    kind: reborn_renamer::providers::MediaKind,
+    query: String,
+    year: Option<i32>,
+}
+#[derive(serde::Deserialize)]
+struct MrChoose {
+    ids: Vec<u32>,
+    candidate: reborn_renamer::providers::Candidate,
+}
+#[derive(serde::Deserialize)]
+struct MrSetEpisode {
+    id: u32,
+    season: i32,
+    episodes: Vec<i32>,
+}
+#[derive(serde::Deserialize)]
+struct MrSetKind {
+    id: u32,
+    kind: reborn_renamer::providers::MediaKind,
+}
+#[derive(serde::Deserialize)]
+struct MrSetOptions {
+    options: reborn_renamer::session::Options,
+}
+#[derive(serde::Deserialize)]
+struct MrHistory {
+    limit: Option<usize>,
+}
+#[derive(serde::Deserialize)]
+struct MrSetKey {
+    kind: String,
+    value: String,
 }
 
 async fn call<A: DeserializeOwned, F, Fut, T>(args: Value, invoke: F) -> Result<Value, ApiError>

@@ -56,8 +56,9 @@ export function profilesFrom(list: AccountDraft[], previous: UsenetProfile[]) {
 }
 
 /** First problem that blocks saving, as an i18n key. */
-export function accountsProblem(list: AccountDraft[], headless = false): string | null {
+export function accountsProblem(list: AccountDraft[], headless = false, needDownload = false): string | null {
   if (!list.some((a) => roleUploads(a.role))) return "accounts.needUpload";
+  if (needDownload && !list.some((a) => roleDownloads(a.role))) return "accounts.needDownload";
   // Headless (web without keyring): passwords come from files, not the form.
   if (list.some((a) => draftMissing(a.draft, a.kept || headless))) return "accounts.incomplete";
   return null;
@@ -77,6 +78,7 @@ export function UsenetAccounts({
   headless = false,
   onRecheck,
   checker = false,
+  needDownload = false,
 }: {
   value: AccountDraft[];
   onChange: (v: AccountDraft[]) => void;
@@ -86,6 +88,7 @@ export function UsenetAccounts({
   headless?: boolean;
   onRecheck?: () => Promise<unknown>;
   checker?: boolean;
+  needDownload?: boolean;
 }) {
   const { t } = useTranslation();
   const visible = value.filter((a) => (a.role === "checker") === checker);
@@ -161,6 +164,7 @@ export function UsenetAccounts({
         </Button>
       </div>}
       {!checker && !visible.some((a) => roleUploads(a.role)) && <Notice tone="bad">{t("accounts.needUpload")}</Notice>}
+      {!checker && needDownload && !visible.some((a) => roleDownloads(a.role)) && <Notice tone="bad">{t("accounts.needDownload")}</Notice>}
     </div>
   );
 }

@@ -28,7 +28,7 @@ function Tabs({
   onRecheck: () => void;
 }) {
   const { t } = useTranslation();
-  const tabs: Tab[] = isWeb() ? ["collaborate"] : ["collaborate", "renamer"];
+  const tabs: Tab[] = ["collaborate", "renamer"];
   return (
     <nav className="sticky top-0 z-30 border-b border-line bg-card/90 backdrop-blur">
       <div className="mx-auto flex w-full max-w-6xl items-center gap-1 px-4 py-1.5 sm:px-6" role="tablist">
@@ -158,7 +158,7 @@ export default function App() {
   );
   if (!ov) return null;
   let body;
-  if (tab === "renamer" && !isWeb()) body = <MediaRenamer />;
+  if (tab === "renamer") body = <MediaRenamer />;
   else if (setup)
     body = (
       <Setup

@@ -3301,6 +3301,7 @@ dependencies = [
  "reborn-nntp",
  "reborn-protocol",
  "reborn-providers",
+ "reborn-renamer",
  "reborn-testkit",
  "reborn-transfer",
  "reborn-updater",
@@ -3417,6 +3418,26 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "reborn-renamer"
+version = "0.1.22"
+dependencies = [
+ "libc",
+ "libloading",
+ "quick-xml",
+ "reborn-core",
+ "reborn-media",
+ "reborn-providers",
+ "reborn-worker",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
