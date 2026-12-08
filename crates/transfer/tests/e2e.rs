@@ -1233,6 +1233,164 @@ async fn strong_obfuscation_sanitizes_mp4_in_place_and_keeps_tracks() {
 }
 
 #[tokio::test]
+async fn strong_obfuscation_sanitizes_avi_in_place_and_keeps_tracks() {
+    use reborn_providers::{ByteSource, OpenedStream, SourceError, Validators};
+
+    struct MemSource(Vec<u8>);
+    #[async_trait::async_trait]
+    impl ByteSource for MemSource {
+        async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+            let start = (offset as usize).min(self.0.len());
+            let chunks: Vec<Result<bytes::Bytes, SourceError>> = self.0[start..]
+                .chunks(16_384)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            Ok(OpenedStream {
+                start_offset: start as u64,
+                range_supported: true,
+                validators: Validators {
+                    size: Some(self.0.len() as u64),
+                    ..Default::default()
+                },
+                name_hints: Default::default(),
+                stream: Box::pin(futures::stream::iter(chunks)),
+            })
+        }
+    }
+
+    fn avi_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len() + (payload.len() & 1));
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+    fn avi_list(ltype: &[u8; 4], children: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + children.len());
+        body.extend_from_slice(ltype);
+        body.extend_from_slice(children);
+        avi_chunk(b"LIST", &body)
+    }
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&125_000u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&1280u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&720u32.to_le_bytes());
+
+    let mut v_strh = vec![0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"XVID");
+    v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&125_000u32.to_le_bytes());
+    let mut v_strf = vec![0u8; 40];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&1280i32.to_le_bytes());
+    v_strf[8..12].copy_from_slice(&720i32.to_le_bytes());
+    v_strf[16..20].copy_from_slice(b"XVID");
+    let v_strl = avi_list(
+        b"strl",
+        &[avi_chunk(b"strh", &v_strh), avi_chunk(b"strf", &v_strf)].concat(),
+    );
+
+    let mut a_strh = vec![0u8; 56];
+    a_strh[0..4].copy_from_slice(b"auds");
+    let mut a_strf = vec![0u8; 18];
+    a_strf[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+    a_strf[2..4].copy_from_slice(&6u16.to_le_bytes());
+    let a_strl = avi_list(
+        b"strl",
+        &[
+            avi_chunk(b"strh", &a_strh),
+            avi_chunk(b"strf", &a_strf),
+            avi_chunk(b"strn", b"Castellano AC3\0"),
+        ]
+        .concat(),
+    );
+
+    let hdrl = avi_list(
+        b"hdrl",
+        &[avi_chunk(b"avih", &avih), v_strl, a_strl].concat(),
+    );
+    let info = avi_list(
+        b"INFO",
+        &[
+            avi_chunk(b"INAM", b"Clasico.AVI.1999-GROUP\0"),
+            avi_chunk(b"ISFT", b"VirtualDubMod 1.5\0"),
+        ]
+        .concat(),
+    );
+    let movi = avi_list(b"movi", &avi_chunk(b"00dc", &vec![0x5Au8; 180_000]));
+    let idx1 = avi_chunk(b"idx1", &[0xCCu8; 64]);
+
+    let body = [hdrl.clone(), info, movi.clone(), idx1.clone()].concat();
+    let mut riff_body = b"AVI ".to_vec();
+    riff_body.extend_from_slice(&body);
+    let avi = avi_chunk(b"RIFF", &riff_body);
+
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let e = Engine::new(
+        engine_cfg(),
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let file_input = FileInput {
+        file_id: "avi-1".into(),
+        job_id: "job-avi-san".into(),
+        file_index: 0,
+        file_count: 1,
+        original_name: "Clasico.AVI.1999.avi".into(),
+        path: Vec::new(),
+        size: avi.len() as u64,
+        source: Arc::new(MemSource(avi.clone())),
+    };
+    let out = transfer_job(
+        &e,
+        "job-avi-san",
+        vec![file_input],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+
+    let mut rebuilt = Vec::new();
+    let d = download_file(&nntp_cfg(&m), &out.nzb.files[0], Some(&mut rebuilt))
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), avi.len(), "exact byte length for idx1");
+    assert_eq!(d.sha256, out.manifest.files[0].sha256);
+
+    let text = String::from_utf8_lossy(&rebuilt);
+    assert!(!text.contains("Clasico.AVI.1999-GROUP"));
+    assert!(!text.contains("VirtualDubMod"));
+
+    // StreamProbe ran BEFORE MediaSanitizer wiped LIST INFO, so the coordinator
+    // receives original title/codecs/duration while Usenet never sees LIST INFO.
+    let probed = out.files[0]
+        .media_info
+        .as_ref()
+        .expect("streaming avi media_info captured");
+    assert_eq!(probed.container_title, "Clasico.AVI.1999-GROUP");
+    assert_eq!(probed.container_ext, "avi");
+    assert_eq!(probed.video_codec, "XVID");
+    assert_eq!(probed.duration_secs, Some(5000));
+    assert_eq!(probed.audio_codec_list(), vec!["AC3"]);
+    assert_eq!(probed.audio_language_list(), vec!["spa"]);
+
+    // hdrl, movi and idx1 must remain untouched bit-for-bit.
+    assert!(rebuilt.windows(hdrl.len()).any(|w| w == hdrl.as_slice()));
+    assert!(rebuilt.windows(movi.len()).any(|w| w == movi.as_slice()));
+    assert!(rebuilt.windows(idx1.len()).any(|w| w == idx1.as_slice()));
+}
+
+#[tokio::test]
 async fn default_par2_posts_obfuscated_recovery_volumes_and_repairs_damage() {
     let origin = HttpOrigin::start().await;
     let m = MockNntp::start(MockNntpConfig::default()).await;

@@ -22,6 +22,8 @@ const MAX_STREAM_CAPTURE: usize = 4 * 1024 * 1024;
 /// 4–12 MiB `moov` due to `stsz`/`stco` sample tables). Freed immediately once
 /// parsed.
 const MAX_MP4_MOOV_CAPTURE: usize = 16 * 1024 * 1024;
+/// Cap for AVI `LIST INFO` chunks when probing metadata.
+const MAX_AVI_INFO_CAPTURE: usize = 256 * 1024;
 
 // ------------------------------------------------ magic-byte video sniff --
 
@@ -1248,7 +1250,333 @@ fn moov_snapshot(moov: &[u8]) -> Option<Snapshot> {
     Some(snap)
 }
 
-/// Reads a native [`Snapshot`] from a local Matroska/WebM or MP4/MOV file.
+// ------------------------------------------------------------------ AVI --
+
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn avi_cstr(bytes: &[u8]) -> String {
+    let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    String::from_utf8_lossy(trimmed).trim().to_string()
+}
+
+fn avi_stream_language(name: &str) -> Option<String> {
+    let direct = parse_language_from_string(name);
+    if !direct.is_empty() {
+        return Some(direct);
+    }
+    crate::lang::detect_filename_languages(name, &[])
+        .into_iter()
+        .next()
+}
+
+fn avi_iter_chunks(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= data.len() {
+        let fourcc = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+        let size = le32(data, off + 4) as usize;
+        let start = off + 8;
+        let end = match start.checked_add(size) {
+            Some(e) if e <= data.len() => e,
+            _ => break,
+        };
+        out.push((fourcc, &data[start..end]));
+        off = end.saturating_add(size & 1);
+    }
+    out
+}
+
+fn avi_info_title(info_body: &[u8]) -> Option<String> {
+    for (fourcc, payload) in avi_iter_chunks(info_body) {
+        if &fourcc == b"INAM" {
+            let title = avi_cstr(payload);
+            if !title.is_empty() {
+                return Some(title);
+            }
+        }
+    }
+    None
+}
+
+fn avi_video_codec(fourcc: [u8; 4]) -> Option<(&'static str, &'static str, &'static str)> {
+    let upper = fourcc.map(|b| b.to_ascii_uppercase());
+    match &upper {
+        b"XVID" => Some(("MPEG-4 Visual", "XVID", "")),
+        b"DIVX" | b"DX50" | b"DIV3" | b"DIV4" | b"DIV5" | b"DIV6" => Some(("DivX", "DIVX", "")),
+        b"H264" | b"X264" | b"AVC1" | b"DAVC" | b"VSSH" => Some(("AVC", "H264", "")),
+        b"HEVC" | b"H265" | b"X265" | b"HVC1" | b"HEV1" => Some(("HEVC", "HEVC", "")),
+        b"MP4V" | b"FMP4" | b"3IV2" | b"3IVX" | b"RMP4" => Some(("MPEG-4 Visual", "MP4V", "4")),
+        b"MPG2" | b"MPEG" | b"EM2V" => Some(("MPEG Video", "MPG2", "2")),
+        b"MPG1" => Some(("MPEG Video", "MPG1", "1")),
+        b"MJPG" | b"JPEG" => Some(("M-JPEG", "MJPG", "")),
+        b"WMV3" | b"WVC1" => Some(("VC-1", "WVC1", "")),
+        b"VP80" => Some(("VP8", "VP80", "")),
+        b"VP90" => Some(("VP9", "VP90", "")),
+        b"AV01" => Some(("AV1", "AV01", "")),
+        _ => None,
+    }
+}
+
+fn avi_audio_format(tag: u16) -> (&'static str, &'static str, &'static str) {
+    match tag {
+        0x0055 => ("MPEG Audio", "Layer 3", "55"),
+        0x0050 => ("MPEG Audio", "Layer 2", "50"),
+        0x2000 => ("AC-3", "", "2000"),
+        0x2001 => ("DTS", "", "2001"),
+        0x00FF | 0x706D | 0x1600 | 0x1602 | 0x4143 => ("AAC", "", "FF"),
+        0x0001 | 0x0003 => ("PCM", "", "1"),
+        0x0160..=0x0163 => ("WMA", "", "161"),
+        0x566F | 0x674F..=0x6771 => ("Vorbis", "", "674F"),
+        0xF1AC => ("FLAC", "", "F1AC"),
+        _ => ("", "", ""),
+    }
+}
+
+fn avi_header_snapshot(hdrl_body: &[u8], info_body: Option<&[u8]>) -> Option<Snapshot> {
+    let mut snap = Snapshot::default();
+    let mut avih_us_per_frame = 0u64;
+    let mut avih_total_frames = 0u64;
+    let mut avih_width = 0u32;
+    let mut avih_height = 0u32;
+    let mut best_video_dur_ms: Option<u64> = None;
+    let mut nested_title: Option<String> = None;
+    let mut video_count = 0usize;
+    let mut audio_count = 0usize;
+    let mut text_count = 0usize;
+
+    for (fourcc, payload) in avi_iter_chunks(hdrl_body) {
+        if &fourcc == b"avih" && payload.len() >= 40 {
+            avih_us_per_frame = u64::from(le32(payload, 0));
+            avih_total_frames = u64::from(le32(payload, 16));
+            avih_width = le32(payload, 32);
+            avih_height = le32(payload, 36);
+        } else if &fourcc == b"LIST" && payload.len() >= 4 {
+            let ltype = &payload[..4];
+            let children = &payload[4..];
+            if ltype == b"INFO" && nested_title.is_none() {
+                nested_title = avi_info_title(children);
+            } else if ltype == b"strl" {
+                let mut stream_type = [0u8; 4];
+                let mut handler = [0u8; 4];
+                let mut scale = 0u64;
+                let mut rate = 0u64;
+                let mut length = 0u64;
+                let mut strf: Option<&[u8]> = None;
+                let mut stream_name = String::new();
+
+                for (sfcc, spay) in avi_iter_chunks(children) {
+                    if &sfcc == b"strh" && spay.len() >= 40 {
+                        stream_type.copy_from_slice(&spay[0..4]);
+                        handler.copy_from_slice(&spay[4..8]);
+                        scale = u64::from(le32(spay, 20));
+                        rate = u64::from(le32(spay, 24));
+                        length = u64::from(le32(spay, 32));
+                    } else if &sfcc == b"strf" {
+                        strf = Some(spay);
+                    } else if &sfcc == b"strn" {
+                        stream_name = avi_cstr(spay);
+                    }
+                }
+
+                match &stream_type {
+                    b"vids" => {
+                        let mut t = Track::new();
+                        let mut w = avih_width;
+                        let mut h = avih_height;
+                        let mut comp = handler;
+                        if let Some(f) = strf
+                            && f.len() >= 20
+                        {
+                            let bw = (le32(f, 4) as i32).unsigned_abs();
+                            let bh = (le32(f, 8) as i32).unsigned_abs();
+                            if bw > 0 {
+                                w = bw;
+                            }
+                            if bh > 0 {
+                                h = bh;
+                            }
+                            let c = [f[16], f[17], f[18], f[19]];
+                            if c.iter().any(|&b| b.is_ascii_alphanumeric()) {
+                                comp = c;
+                            }
+                        }
+                        if w > 0 {
+                            kv(&mut t, "Width", w.to_string());
+                        }
+                        if h > 0 {
+                            kv(&mut t, "Height", h.to_string());
+                        }
+                        if let Some((fmt, cid, ver)) = avi_video_codec(comp) {
+                            kv(&mut t, "Format", fmt);
+                            if !cid.is_empty() {
+                                kv(&mut t, "CodecID", cid);
+                            }
+                            if !ver.is_empty() {
+                                kv(&mut t, "Format_Version", ver);
+                            }
+                        } else if comp.iter().all(|&b| b.is_ascii_graphic() || b == b' ') {
+                            let s = std::str::from_utf8(&comp).unwrap_or("").trim();
+                            if !s.is_empty() {
+                                kv(&mut t, "Format", s);
+                                kv(&mut t, "CodecID", s);
+                            }
+                        }
+                        if rate > 0 && scale > 0 && length > 0 {
+                            let dur_ms = ((u128::from(length) * u128::from(scale) * 1000)
+                                / u128::from(rate)) as u64;
+                            if dur_ms > 0 {
+                                kv(&mut t, "Duration", dur_ms.to_string());
+                                best_video_dur_ms =
+                                    Some(best_video_dur_ms.map_or(dur_ms, |prev| prev.max(dur_ms)));
+                            }
+                        }
+                        if !stream_name.is_empty() {
+                            kv(&mut t, "Title", &stream_name);
+                        }
+                        snap.push(Kind::Video, t);
+                        video_count += 1;
+                    }
+                    b"auds" => {
+                        let mut t = Track::new();
+                        if let Some(f) = strf
+                            && f.len() >= 4
+                        {
+                            let mut tag = le16(f, 0);
+                            let ch = le16(f, 2);
+                            if tag == 0xFFFE && f.len() >= 26 {
+                                tag = le16(f, 24);
+                            }
+                            let (fmt, prof, cid) = avi_audio_format(tag);
+                            if !fmt.is_empty() {
+                                kv(&mut t, "Format", fmt);
+                            }
+                            if !prof.is_empty() {
+                                kv(&mut t, "Format_Profile", prof);
+                            }
+                            if !cid.is_empty() {
+                                kv(&mut t, "CodecID", cid);
+                            }
+                            if ch > 0 {
+                                kv(&mut t, "Channel(s)", ch.to_string());
+                            }
+                        }
+                        if !stream_name.is_empty() {
+                            kv(&mut t, "Title", &stream_name);
+                            if let Some(lang) = avi_stream_language(&stream_name) {
+                                kv(&mut t, "Language", lang);
+                            }
+                        }
+                        snap.push(Kind::Audio, t);
+                        audio_count += 1;
+                    }
+                    b"txts" => {
+                        let mut t = Track::new();
+                        if !stream_name.is_empty() {
+                            kv(&mut t, "Title", &stream_name);
+                            if let Some(lang) = avi_stream_language(&stream_name) {
+                                kv(&mut t, "Language", lang);
+                            }
+                        }
+                        snap.push(Kind::Text, t);
+                        text_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if video_count == 0 && audio_count == 0 {
+        return None;
+    }
+
+    let mut general = Track::new();
+    kv(&mut general, "Format", "AVI");
+    if let Some(title) = info_body.and_then(avi_info_title).or(nested_title) {
+        kv(&mut general, "Title", title);
+    }
+    let dur_ms = best_video_dur_ms.or_else(|| {
+        (avih_us_per_frame > 0 && avih_total_frames > 0).then(|| {
+            ((u128::from(avih_total_frames) * u128::from(avih_us_per_frame)) / 1000) as u64
+        })
+    });
+    if let Some(ms) = dur_ms
+        && ms > 0
+    {
+        kv(&mut general, "Duration", ms.to_string());
+    }
+    kv(&mut general, "AudioCount", audio_count.to_string());
+    kv(&mut general, "TextCount", text_count.to_string());
+    snap.push(Kind::General, general);
+    Some(snap)
+}
+
+fn avi<R: Read + Seek>(r: &mut R) -> Option<Snapshot> {
+    let mut head = [0u8; 12];
+    r.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"AVI " {
+        return None;
+    }
+    let riff_size = u64::from(le32(&head, 4));
+    if riff_size < 4 {
+        return None;
+    }
+    let end = 8u64.saturating_add(riff_size);
+    let mut hdrl: Option<Vec<u8>> = None;
+    let mut info: Option<Vec<u8>> = None;
+
+    for _ in 0..1024 {
+        let pos = r.stream_position().ok()?;
+        if pos + 8 > end {
+            break;
+        }
+        let mut ch = [0u8; 8];
+        if r.read_exact(&mut ch).is_err() {
+            break;
+        }
+        let fourcc = [ch[0], ch[1], ch[2], ch[3]];
+        let size = u64::from(le32(&ch, 4));
+        let next = pos
+            .checked_add(8)?
+            .checked_add(size)?
+            .checked_add(size & 1)?;
+        if &fourcc == b"LIST" && size >= 4 {
+            let mut ltype = [0u8; 4];
+            if r.read_exact(&mut ltype).is_err() {
+                break;
+            }
+            let body_len = size - 4;
+            if &ltype == b"hdrl" && hdrl.is_none() && body_len <= MAX_STREAM_CAPTURE as u64 {
+                let mut buf = vec![0u8; body_len as usize];
+                r.read_exact(&mut buf).ok()?;
+                hdrl = Some(buf);
+            } else if &ltype == b"INFO" && info.is_none() && body_len <= MAX_AVI_INFO_CAPTURE as u64
+            {
+                let mut buf = vec![0u8; body_len as usize];
+                if r.read_exact(&mut buf).is_ok() {
+                    info = Some(buf);
+                }
+            }
+        }
+        if hdrl.is_some() && info.is_some() {
+            break;
+        }
+        if next > end || r.seek(SeekFrom::Start(next)).is_err() {
+            break;
+        }
+    }
+
+    let hdrl = hdrl?;
+    avi_header_snapshot(&hdrl, info.as_deref())
+}
+
+/// Reads a native [`Snapshot`] from a local Matroska/WebM, MP4/MOV, or AVI file.
 pub fn native_snapshot(path: &Path) -> Option<Snapshot> {
     let mut f = File::open(path).ok()?;
     let mut magic = [0u8; 12];
@@ -1263,6 +1591,9 @@ pub fn native_snapshot(path: &Path) -> Option<Snapshot> {
     ) {
         return mp4(&mut f);
     }
+    if &magic[0..4] == b"RIFF" && &magic[8..12] == b"AVI " {
+        return avi(&mut f);
+    }
     None
 }
 
@@ -1274,6 +1605,11 @@ pub fn mkv_snapshot<R: Read + Seek>(r: &mut R) -> Option<Snapshot> {
 /// Parses an ISO BMFF (MP4/MOV) stream into a MediaInfo [`Snapshot`].
 pub fn mp4_snapshot<R: Read + Seek>(r: &mut R) -> Option<Snapshot> {
     mp4(r)
+}
+
+/// Parses a RIFF/AVI stream into a MediaInfo [`Snapshot`].
+pub fn avi_snapshot<R: Read + Seek>(r: &mut R) -> Option<Snapshot> {
+    avi(r)
 }
 
 /// Alias for [`native_snapshot`] matching the desktop renamer module API.
@@ -1363,6 +1699,12 @@ fn mkv_prefix_ready(buf: &[u8]) -> (bool, bool) {
 }
 
 #[derive(Debug)]
+enum AviCaptureKind {
+    Hdrl,
+    Info,
+}
+
+#[derive(Debug)]
 enum StreamState {
     Detect(Vec<u8>),
     /// Buffering leading MKV bytes (up to `MAX_STREAM_CAPTURE`) until `Info` +
@@ -1375,10 +1717,22 @@ enum StreamState {
         skip_remaining: u64,
         capturing_moov: Option<(usize, Vec<u8>)>,
     },
+    /// Streaming top-level RIFF/AVI chunks before `LIST movi`: captures
+    /// `LIST hdrl` and any pre-`movi` `LIST INFO` with bounded RAM and frees
+    /// everything as soon as `movi` begins.
+    Avi {
+        riff_remaining: u64,
+        hdr: Vec<u8>,
+        skip_remaining: u64,
+        capturing: Option<(AviCaptureKind, usize, usize, Vec<u8>)>,
+        hdrl: Option<Vec<u8>>,
+        info: Option<Vec<u8>>,
+    },
     Done(Option<Snapshot>),
 }
 
-/// Zero-disk, bounded-RAM streaming header inspector for MKV/WebM and MP4/MOV.
+/// Zero-disk, bounded-RAM streaming header inspector for MKV/WebM, MP4/MOV,
+/// and RIFF/AVI.
 ///
 /// Feed raw bytes BEFORE any container sanitizer strips `Title`; once parsed,
 /// internal buffers are freed immediately and further `push` calls are no-ops.
@@ -1443,6 +1797,21 @@ impl StreamProbe {
                     capturing_moov: None,
                 };
                 self.push_mp4(&prefix);
+            } else if &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"AVI " {
+                let riff_size = u64::from(le32(&prefix, 4));
+                if riff_size < 4 {
+                    self.state = StreamState::Done(None);
+                    return;
+                }
+                self.state = StreamState::Avi {
+                    riff_remaining: riff_size - 4,
+                    hdr: Vec::with_capacity(12),
+                    skip_remaining: 0,
+                    capturing: None,
+                    hdrl: None,
+                    info: None,
+                };
+                self.push_avi(&prefix[12..]);
             } else {
                 self.state = StreamState::Done(None);
                 return;
@@ -1451,6 +1820,7 @@ impl StreamProbe {
         match &mut self.state {
             StreamState::Mkv(_) => self.push_mkv(chunk),
             StreamState::Mp4 { .. } => self.push_mp4(chunk),
+            StreamState::Avi { .. } => self.push_avi(chunk),
             StreamState::Detect(_) | StreamState::Done(_) => {}
         }
     }
@@ -1558,6 +1928,135 @@ impl StreamProbe {
         }
     }
 
+    fn push_avi(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            let StreamState::Avi {
+                riff_remaining,
+                hdr,
+                skip_remaining,
+                capturing,
+                hdrl,
+                info,
+            } = &mut self.state
+            else {
+                return;
+            };
+            if *skip_remaining > 0 {
+                let drop_n = (*skip_remaining).min(chunk.len() as u64) as usize;
+                *skip_remaining -= drop_n as u64;
+                chunk = &chunk[drop_n..];
+                continue;
+            }
+            if let Some((kind, target, pad, body)) = capturing.as_mut() {
+                let need = target.saturating_sub(body.len());
+                let take = need.min(chunk.len());
+                body.extend_from_slice(&chunk[..take]);
+                chunk = &chunk[take..];
+                if body.len() >= *target {
+                    let done_body = std::mem::take(body);
+                    let trailing_pad = *pad as u64;
+                    match kind {
+                        AviCaptureKind::Hdrl => *hdrl = Some(done_body),
+                        AviCaptureKind::Info => *info = Some(done_body),
+                    }
+                    *capturing = None;
+                    *skip_remaining = trailing_pad;
+                    if hdrl.is_some() && info.is_some() {
+                        let snap = avi_header_snapshot(hdrl.as_deref().unwrap(), info.as_deref());
+                        self.state = StreamState::Done(snap);
+                        return;
+                    }
+                }
+                continue;
+            }
+            if *riff_remaining < 8 {
+                let snap = hdrl
+                    .as_deref()
+                    .and_then(|h| avi_header_snapshot(h, info.as_deref()));
+                self.state = StreamState::Done(snap);
+                return;
+            }
+            if hdr.len() < 8 {
+                let take = (8 - hdr.len()).min(chunk.len());
+                hdr.extend_from_slice(&chunk[..take]);
+                chunk = &chunk[take..];
+                if hdr.len() < 8 {
+                    continue;
+                }
+            }
+            if &hdr[0..4] == b"LIST" && hdr.len() < 12 {
+                let take = (12 - hdr.len()).min(chunk.len());
+                hdr.extend_from_slice(&chunk[..take]);
+                chunk = &chunk[take..];
+                if hdr.len() < 12 {
+                    continue;
+                }
+            }
+            let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
+            let size = u64::from(le32(hdr, 4));
+            let pad = size & 1;
+            let total = 8u64.saturating_add(size).saturating_add(pad);
+            let list_type = if &fourcc == b"LIST" {
+                Some([hdr[8], hdr[9], hdr[10], hdr[11]])
+            } else {
+                None
+            };
+            hdr.clear();
+
+            if total > *riff_remaining && 8u64.saturating_add(size) != *riff_remaining {
+                let snap = hdrl
+                    .as_deref()
+                    .and_then(|h| avi_header_snapshot(h, info.as_deref()));
+                self.state = StreamState::Done(snap);
+                return;
+            }
+            let consume = total.min(*riff_remaining);
+            *riff_remaining -= consume;
+
+            if let Some(ltype) = list_type {
+                if size < 4 {
+                    self.state = StreamState::Done(
+                        hdrl.as_deref()
+                            .and_then(|h| avi_header_snapshot(h, info.as_deref())),
+                    );
+                    return;
+                }
+                let body_len = size - 4;
+                let actual_pad = consume.saturating_sub(8 + size) as usize;
+                if &ltype == b"hdrl" && hdrl.is_none() && body_len <= MAX_STREAM_CAPTURE as u64 {
+                    let sz = body_len as usize;
+                    *capturing = Some((
+                        AviCaptureKind::Hdrl,
+                        sz,
+                        actual_pad,
+                        Vec::with_capacity(sz.min(64 * 1024)),
+                    ));
+                } else if &ltype == b"INFO"
+                    && info.is_none()
+                    && body_len <= MAX_AVI_INFO_CAPTURE as u64
+                {
+                    let sz = body_len as usize;
+                    *capturing = Some((
+                        AviCaptureKind::Info,
+                        sz,
+                        actual_pad,
+                        Vec::with_capacity(sz.min(16 * 1024)),
+                    ));
+                } else if &ltype == b"movi" && hdrl.is_some() {
+                    // `hdrl` already has video/audio codecs, dimensions, and
+                    // duration: finalize immediately without buffering `movi`.
+                    let snap = avi_header_snapshot(hdrl.as_deref().unwrap(), info.as_deref());
+                    self.state = StreamState::Done(snap);
+                    return;
+                } else {
+                    *skip_remaining = consume.saturating_sub(12);
+                }
+            } else {
+                *skip_remaining = consume.saturating_sub(8);
+            }
+        }
+    }
+
     pub fn finish(mut self) -> Option<MediaProbeInfo> {
         let snap = match std::mem::replace(&mut self.state, StreamState::Done(None)) {
             StreamState::Done(s) => s,
@@ -1566,7 +2065,12 @@ impl StreamProbe {
                 capturing_moov: Some((_, body)),
                 ..
             } => moov_snapshot(&body),
-            StreamState::Detect(_) | StreamState::Mp4 { .. } => None,
+            StreamState::Avi {
+                hdrl: Some(h),
+                info,
+                ..
+            } => avi_header_snapshot(&h, info.as_deref()),
+            StreamState::Detect(_) | StreamState::Mp4 { .. } | StreamState::Avi { .. } => None,
         }?;
         let mut info = gather(&snap, &self.basename, false, ProbeSource::Native);
         if let Some(ext) = self.sniffed_ext {
@@ -1706,5 +2210,131 @@ mod tests {
         assert_eq!(info.duration_secs, Some(5400));
         assert_eq!(info.video_format(), "1080p");
         assert_eq!(info.video_codec, "h264");
+    }
+
+    fn avi_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len() + (payload.len() & 1));
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn avi_list(ltype: &[u8; 4], children: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + children.len());
+        body.extend_from_slice(ltype);
+        body.extend_from_slice(children);
+        avi_chunk(b"LIST", &body)
+    }
+
+    fn sample_avi(info_after_movi: bool) -> Vec<u8> {
+        // avih: 25 fps (40_000 us/frame), 150_000 frames (6000s), 1280x720
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&150_000u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&1280u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&720u32.to_le_bytes());
+
+        // Video strl: XVID 1280x720, scale=1, rate=25, length=150_000 -> 6000s
+        let mut v_strh = vec![0u8; 56];
+        v_strh[0..4].copy_from_slice(b"vids");
+        v_strh[4..8].copy_from_slice(b"XVID");
+        v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        v_strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        v_strh[32..36].copy_from_slice(&150_000u32.to_le_bytes());
+
+        let mut v_strf = vec![0u8; 40];
+        v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        v_strf[4..8].copy_from_slice(&1280i32.to_le_bytes());
+        v_strf[8..12].copy_from_slice(&720i32.to_le_bytes());
+        v_strf[16..20].copy_from_slice(b"XVID");
+        let v_strl = avi_list(
+            b"strl",
+            &[avi_chunk(b"strh", &v_strh), avi_chunk(b"strf", &v_strf)].concat(),
+        );
+
+        // Audio 1: AC-3 5.1 Spanish
+        let mut a1_strh = vec![0u8; 56];
+        a1_strh[0..4].copy_from_slice(b"auds");
+        let mut a1_strf = vec![0u8; 18];
+        a1_strf[0..2].copy_from_slice(&0x2000u16.to_le_bytes());
+        a1_strf[2..4].copy_from_slice(&6u16.to_le_bytes());
+        let a1_strl = avi_list(
+            b"strl",
+            &[
+                avi_chunk(b"strh", &a1_strh),
+                avi_chunk(b"strf", &a1_strf),
+                avi_chunk(b"strn", b"Castellano AC3\0"),
+            ]
+            .concat(),
+        );
+
+        // Audio 2: MP3 stereo English
+        let mut a2_strh = vec![0u8; 56];
+        a2_strh[0..4].copy_from_slice(b"auds");
+        let mut a2_strf = vec![0u8; 18];
+        a2_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        a2_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        let a2_strl = avi_list(
+            b"strl",
+            &[
+                avi_chunk(b"strh", &a2_strh),
+                avi_chunk(b"strf", &a2_strf),
+                avi_chunk(b"strn", b"English MP3\0"),
+            ]
+            .concat(),
+        );
+
+        let hdrl = avi_list(
+            b"hdrl",
+            &[avi_chunk(b"avih", &avih), v_strl, a1_strl, a2_strl].concat(),
+        );
+        let info = avi_list(b"INFO", &avi_chunk(b"INAM", b"El Laberinto (2006)\0"));
+        let movi = avi_list(b"movi", &avi_chunk(b"00dc", &vec![0x5Au8; 64 * 1024]));
+        let idx1 = avi_chunk(b"idx1", &[0u8; 32]);
+
+        let body = if info_after_movi {
+            [hdrl, movi, idx1, info].concat()
+        } else {
+            [hdrl, info, movi, idx1].concat()
+        };
+        let mut riff_body = Vec::with_capacity(4 + body.len());
+        riff_body.extend_from_slice(b"AVI ");
+        riff_body.extend_from_slice(&body);
+        avi_chunk(b"RIFF", &riff_body)
+    }
+
+    #[test]
+    fn stream_probe_and_file_probe_read_avi_metadata() {
+        let avi = sample_avi(false);
+        assert_eq!(sniff_video_ext_bytes(&avi), Some("avi"));
+        let mut probe = StreamProbe::new("obf_avi_name");
+        for chunk in avi.chunks(29) {
+            probe.push(chunk);
+        }
+        assert!(probe.is_done());
+        let info = probe.finish().expect("probed avi stream");
+        assert_eq!(info.container_ext, "avi");
+        assert_eq!(info.container_title, "El Laberinto (2006)");
+        assert_eq!(info.duration_secs, Some(6000));
+        assert_eq!(info.width, 1280);
+        assert_eq!(info.height, 720);
+        assert_eq!(info.video_codec, "XVID");
+        assert_eq!(info.audio_codec_list(), vec!["AC3", "MP3"]);
+        assert_eq!(info.audio_language_list(), vec!["spa", "eng"]);
+        assert_eq!(info.audio[0].channels, 6);
+        assert_eq!(info.audio[1].channels, 2);
+
+        // File-mode probe also recovers trailing `LIST INFO` placed after `movi`/`idx1`.
+        let avi_trailing = sample_avi(true);
+        let snap = avi_snapshot(&mut Cursor::new(&avi_trailing)).expect("file avi snapshot");
+        let file_info = gather(&snap, "movie", false, ProbeSource::Native);
+        assert_eq!(file_info.container_title, "El Laberinto (2006)");
+        assert_eq!(file_info.duration_secs, Some(6000));
+        assert_eq!(file_info.video_codec, "XVID");
+        assert_eq!(file_info.audio_codec_list(), vec!["AC3", "MP3"]);
     }
 }

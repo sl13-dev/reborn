@@ -19,10 +19,12 @@
 //!   (Stremio, Nuvio, NZBDav, AltMount) works without any re-encoding or
 //!   client-side decryption.
 
+pub mod avi;
 pub mod mkv;
 pub mod mp4;
 pub mod seed;
 
+pub use avi::{AviSanitizeStats, AviSanitizer};
 pub use mkv::{MkvSanitizer, SanitizeStats};
 pub use mp4::{Mp4SanitizeStats, Mp4Sanitizer};
 pub use seed::{ArticleMetadata, ObfuscationSeed, SeedError};
@@ -36,12 +38,14 @@ enum MediaInner {
     Detect { media_uid: [u8; 16], buf: Vec<u8> },
     Mkv(MkvSanitizer),
     Mp4(Mp4Sanitizer),
+    Avi(AviSanitizer),
     Passthrough,
 }
 
 /// Unified streaming, exact-length container sanitizer that auto-detects
-/// Matroska/WebM (`1A 45 DF A3`) and ISO BMFF MP4/M4V/M4A/MOV (`....ftyp`)
-/// in the first 8 bytes and passes all other streams through untouched.
+/// Matroska/WebM (`1A 45 DF A3`), ISO BMFF MP4/M4V/M4A/MOV (`....ftyp`), and
+/// RIFF/AVI (`RIFF....AVI `) in the leading bytes and passes all other streams
+/// through untouched.
 pub struct MediaSanitizer {
     inner: MediaInner,
 }
@@ -51,7 +55,7 @@ impl MediaSanitizer {
         Self {
             inner: MediaInner::Detect {
                 media_uid,
-                buf: Vec::with_capacity(8),
+                buf: Vec::with_capacity(12),
             },
         }
     }
@@ -68,6 +72,15 @@ impl MediaSanitizer {
                     ..Default::default()
                 }
             }
+            MediaInner::Avi(a) => {
+                let s = a.stats();
+                SanitizeStats {
+                    detected_avi: s.detected_avi,
+                    avi_chunks_cleared: s.chunks_cleared,
+                    avi_bytes_cleared: s.bytes_cleared,
+                    ..Default::default()
+                }
+            }
             MediaInner::Detect { .. } | MediaInner::Passthrough => SanitizeStats::default(),
         }
     }
@@ -81,6 +94,7 @@ impl MediaSanitizer {
             MediaInner::Detect { .. } => false,
             MediaInner::Mkv(m) => m.try_advance_passthrough(len),
             MediaInner::Mp4(m) => m.try_advance_passthrough(len),
+            MediaInner::Avi(a) => a.try_advance_passthrough(len),
             MediaInner::Passthrough => true,
         }
     }
@@ -91,7 +105,7 @@ impl MediaSanitizer {
             return;
         }
         if let MediaInner::Detect { media_uid, buf } = &mut self.inner {
-            let need = 8usize.saturating_sub(buf.len()).min(input.len());
+            let need = 12usize.saturating_sub(buf.len()).min(input.len());
             buf.extend_from_slice(&input[..need]);
             input = &input[need..];
 
@@ -101,13 +115,26 @@ impl MediaSanitizer {
                 let mut mkv = MkvSanitizer::new(uid);
                 mkv.push(&prefix, out);
                 self.inner = MediaInner::Mkv(mkv);
-            } else if buf.len() < 8 {
-                return;
-            } else if &buf[4..8] == b"ftyp" {
+            } else if buf.len() >= 8 && &buf[4..8] == b"ftyp" {
                 let prefix = std::mem::take(buf);
                 let mut mp4 = Mp4Sanitizer::new();
                 mp4.push(&prefix, out);
                 self.inner = MediaInner::Mp4(mp4);
+            } else if buf.len() >= 4 && &buf[..4] == b"RIFF" {
+                if buf.len() < 12 {
+                    return;
+                }
+                let prefix = std::mem::take(buf);
+                if &prefix[8..12] == b"AVI " {
+                    let mut avi = AviSanitizer::new();
+                    avi.push(&prefix, out);
+                    self.inner = MediaInner::Avi(avi);
+                } else {
+                    out.extend_from_slice(&prefix);
+                    self.inner = MediaInner::Passthrough;
+                }
+            } else if buf.len() < 8 {
+                return;
             } else {
                 out.extend_from_slice(buf);
                 self.inner = MediaInner::Passthrough;
@@ -120,6 +147,7 @@ impl MediaSanitizer {
             MediaInner::Detect { .. } => {}
             MediaInner::Mkv(m) => m.push(input, out),
             MediaInner::Mp4(m) => m.push(input, out),
+            MediaInner::Avi(a) => a.push(input, out),
             MediaInner::Passthrough => out.extend_from_slice(input),
         }
     }
@@ -134,6 +162,7 @@ impl MediaSanitizer {
             }
             MediaInner::Mkv(m) => m.finish(out),
             MediaInner::Mp4(m) => m.finish(out),
+            MediaInner::Avi(a) => a.finish(out),
             MediaInner::Passthrough => {}
         }
     }
@@ -321,6 +350,35 @@ mod tests {
             sanitize_reader_to_writer(&short[..], &mut out_short, [0x55; 16]).unwrap();
         assert_eq!(w_short, 3);
         assert_eq!(out_short, short);
-        assert!(!st_short.detected_mkv && !st_short.detected_mp4);
+        assert!(!st_short.detected_mkv && !st_short.detected_mp4 && !st_short.detected_avi);
+    }
+
+    #[test]
+    fn media_sanitizer_autodetects_avi() {
+        let mut info_body = b"INFOINAM".to_vec();
+        let title = b"Private.AVI.2026\0";
+        info_body.extend_from_slice(&(title.len() as u32).to_le_bytes());
+        info_body.extend_from_slice(title);
+        if title.len() & 1 == 1 {
+            info_body.push(0);
+        }
+        let mut list_info = b"LIST".to_vec();
+        list_info.extend_from_slice(&(info_body.len() as u32).to_le_bytes());
+        list_info.extend_from_slice(&info_body);
+
+        let mut avi_body = b"AVI ".to_vec();
+        avi_body.extend_from_slice(&list_info);
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&(avi_body.len() as u32).to_le_bytes());
+        avi.extend_from_slice(&avi_body);
+
+        let mut out = Vec::new();
+        let (written, stats) = sanitize_reader_to_writer(&avi[..], &mut out, [0x66; 16]).unwrap();
+        assert_eq!(written as usize, avi.len());
+        assert_eq!(out.len(), avi.len());
+        assert!(stats.detected_avi);
+        assert!(!stats.detected_mkv && !stats.detected_mp4);
+        assert_eq!(stats.avi_chunks_cleared, 1);
+        assert!(!String::from_utf8_lossy(&out).contains("Private.AVI.2026"));
     }
 }

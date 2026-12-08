@@ -73,6 +73,9 @@ pub struct SanitizeStats {
     pub detected_mp4: bool,
     pub mp4_boxes_cleared: usize,
     pub mp4_bytes_cleared: u64,
+    pub detected_avi: bool,
+    pub avi_chunks_cleared: usize,
+    pub avi_bytes_cleared: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
