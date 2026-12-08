@@ -257,8 +257,34 @@ fn media_info_of(it: &Item) -> Option<reborn_protocol::FileMediaInfo> {
 /// ISO 639-2 code of a language tag or name (`es`, `spa`, `Español`), or
 /// `None` for `und` and what is not a language.
 fn language_code(value: &str) -> Option<String> {
+    // Latin American Spanish is its own language for uploads: never `spa`.
+    if is_latino(value) {
+        return Some("lat".into());
+    }
     let code = lang::parse_language_from_string(value.trim());
     (!code.is_empty() && !matches!(code.as_str(), "und" | "zxx" | "mis")).then_some(code)
+}
+
+fn is_latino(value: &str) -> bool {
+    let v = value.trim().to_lowercase().replace('_', "-");
+    matches!(
+        v.as_str(),
+        "lat"
+            | "latino"
+            | "latam"
+            | "es-419"
+            | "spa-419"
+            | "es-la"
+            | "es-mx"
+            | "es-ar"
+            | "es-co"
+            | "es-cl"
+            | "es-pe"
+            | "es-ve"
+            | "es-us"
+    ) || v.contains("latin america")
+        || v.contains("latinoam")
+        || v.contains("(419)")
 }
 
 #[derive(Default)]
@@ -1988,6 +2014,22 @@ fn problem_code(p: NameProblem) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latino_is_not_uploaded_as_spanish() {
+        for v in [
+            "lat",
+            "Latino",
+            "es-419",
+            "es_MX",
+            "Spanish (Latin America)",
+        ] {
+            assert_eq!(super::language_code(v).as_deref(), Some("lat"), "{v}");
+        }
+        for v in ["spa", "es", "es-ES", "Spanish", "Castellano"] {
+            assert_eq!(super::language_code(v).as_deref(), Some("spa"), "{v}");
+        }
+    }
+
     use super::*;
 
     fn write(p: &Path, bytes: &[u8]) {
