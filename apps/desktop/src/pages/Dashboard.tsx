@@ -501,10 +501,13 @@ function Accounts({ ov, onSettings, onChanged }: { ov: Overview; onSettings: () 
   );
 }
 
+type CommunityTab = "live" | "recent" | "ranking";
+
 function Community() {
   const { t, i18n } = useTranslation();
   const [c, setC] = useState<CommunityOverview | null>(null);
   const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState<CommunityTab>("live");
   const [page, setPage] = useState(0);
   useEffect(() => {
     let alive = true;
@@ -519,6 +522,7 @@ function Community() {
   if (!c?.enabled) return null;
   const me = c.ranking.find((r) => r.you);
   const online = c.online_count ?? c.online.length;
+  const hasDetails = c.online.length > 0 || c.recent.length > 0 || c.ranking.length > 0;
   // The coordinator sends the top positions in order and, when you are lower
   // down, your own row last: page through the former and pin the latter.
   const top = c.ranking.filter((r, i) => r.position === i + 1);
@@ -527,6 +531,11 @@ function Community() {
   const current = Math.min(page, pages - 1);
   const rows = top.slice(current * RANK_PAGE, (current + 1) * RANK_PAGE);
   const myPage = me && !pinned ? Math.floor((me.position - 1) / RANK_PAGE) : null;
+  const tabs: { id: CommunityTab; label: string; count: number }[] = [
+    { id: "live", label: t("dash.tabLive"), count: c.online.length },
+    { id: "recent", label: t("dash.tabRecent"), count: c.recent.length },
+    { id: "ranking", label: t("dash.tabRanking"), count: c.ranking.length },
+  ];
   return (
     <Card className="p-0">
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 p-5">
@@ -556,7 +565,7 @@ function Community() {
             </Pill>
           )}
         </div>
-        {c.ranking.length > 0 && (
+        {hasDetails && (
           <Button variant="ghost" className="h-8 px-3 text-xs" onClick={() => setOpen(!open)}>
             {open ? t("dash.hideRanking") : t("dash.showRanking")}
           </Button>
@@ -564,36 +573,146 @@ function Community() {
       </div>
       {open && (
         <div className="fade-in border-t border-line">
-          <ol className="divide-y divide-line">
-            {rows.map((r) => (
-              <RankRow key={r.position} r={r} />
+          <div className="flex items-center gap-1 border-b border-line px-4 py-2 text-xs" role="tablist">
+            {tabs.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
+                  tab === item.id
+                    ? "bg-violet-100 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                <span>{item.label}</span>
+                <span className="tabular-nums opacity-70">{item.count}</span>
+              </button>
             ))}
-            {pinned && (
-              <>
-                <li className="px-5 py-1 text-center text-xs text-muted" aria-hidden>…</li>
-                <RankRow r={pinned} />
-              </>
-            )}
-          </ol>
-          {pages > 1 && (
-            <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2 text-xs text-muted">
-              <Button variant="ghost" className="h-8 w-8 shrink-0 px-0!" aria-label={t("dash.prev")} disabled={current === 0} onClick={() => setPage(current - 1)}>
-                <ChevronLeft size={16} />
-              </Button>
-              <span className="tabular-nums">{t("dash.page", { n: current + 1, total: pages })}</span>
-              {myPage !== null && myPage !== current && (
-                <Button variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setPage(myPage)}>
-                  {t("dash.goToMe")}
-                </Button>
+          </div>
+
+          {tab === "live" && (
+            c.online.length === 0 ? (
+              <p className="px-5 py-4 text-xs text-muted">{t("dash.noOnline")}</p>
+            ) : (
+              <ul className="divide-y divide-line">
+                {c.online.map((u, idx) => (
+                  <OnlineRow key={`${u.nick ?? "anon"}-${idx}`} u={u} />
+                ))}
+              </ul>
+            )
+          )}
+
+          {tab === "recent" && (
+            c.recent.length === 0 ? (
+              <p className="px-5 py-4 text-xs text-muted">{t("dash.noRecent")}</p>
+            ) : (
+              <ul className="divide-y divide-line">
+                {c.recent.map((item, idx) => (
+                  <RecentRow key={`${item.completed_at}-${idx}`} item={item} />
+                ))}
+              </ul>
+            )
+          )}
+
+          {tab === "ranking" && (
+            <>
+              <ol className="divide-y divide-line">
+                {rows.map((r) => (
+                  <RankRow key={r.position} r={r} />
+                ))}
+                {pinned && (
+                  <>
+                    <li className="px-5 py-1 text-center text-xs text-muted" aria-hidden>…</li>
+                    <RankRow r={pinned} />
+                  </>
+                )}
+              </ol>
+              {pages > 1 && (
+                <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2 text-xs text-muted">
+                  <Button variant="ghost" className="h-8 w-8 shrink-0 px-0!" aria-label={t("dash.prev")} disabled={current === 0} onClick={() => setPage(current - 1)}>
+                    <ChevronLeft size={16} />
+                  </Button>
+                  <span className="tabular-nums">{t("dash.page", { n: current + 1, total: pages })}</span>
+                  {myPage !== null && myPage !== current && (
+                    <Button variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setPage(myPage)}>
+                      {t("dash.goToMe")}
+                    </Button>
+                  )}
+                  <Button variant="ghost" className="h-8 w-8 shrink-0 px-0!" aria-label={t("dash.next")} disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>
+                    <ChevronRight size={16} />
+                  </Button>
+                </div>
               )}
-              <Button variant="ghost" className="h-8 w-8 shrink-0 px-0!" aria-label={t("dash.next")} disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>
-                <ChevronRight size={16} />
-              </Button>
-            </div>
+            </>
           )}
         </div>
       )}
     </Card>
+  );
+}
+
+function OnlineRow({ u }: { u: CommunityOverview["online"][number] }) {
+  const { t } = useTranslation();
+  const statusLabel = t(`dash.workerStatus.${u.status}`, { defaultValue: u.status });
+  return (
+    <li className={`px-5 py-2.5 text-sm ${u.you ? "bg-violet-50/70 dark:bg-violet-500/10" : ""}`}>
+      <div className="flex items-center gap-3">
+        <span className="min-w-0 flex-1 truncate font-medium">
+          {u.nick ? `@${u.nick}` : t("dash.anon")}
+          {u.you && <span className="ml-1.5 text-xs font-normal text-violet-600 dark:text-violet-400">({t("dash.you")})</span>}
+        </span>
+        <span className="text-xs text-muted">{statusLabel}</span>
+        {u.upload_bytes_per_sec > 0 && (
+          <span className="w-24 text-right text-xs font-medium tabular-nums text-violet-700 dark:text-violet-300">
+            {formatSpeed(u.upload_bytes_per_sec)}
+          </span>
+        )}
+      </div>
+      {u.uploads.length > 0 && (
+        <ul className="mt-1.5 space-y-1.5">
+          {u.uploads.map((up, i) => {
+            const frac = up.bytes_total > 0 ? Math.min(1, up.bytes_confirmed / up.bytes_total) : null;
+            return (
+              <li key={i} className="space-y-1 text-xs text-muted">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 flex-1 truncate" title={up.title ?? undefined}>
+                    {up.title ?? t("dash.resolvingLink")}
+                  </span>
+                  {frac !== null && (
+                    <span className="shrink-0 tabular-nums">
+                      {(frac * 100).toFixed(0)}% · {formatBytes(up.bytes_confirmed)} / {formatBytes(up.bytes_total)}
+                    </span>
+                  )}
+                </div>
+                {frac !== null && <ProgressBar value={frac} className="h-1.5" />}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function RecentRow({ item }: { item: CommunityOverview["recent"][number] }) {
+  const { t, i18n } = useTranslation();
+  const time = new Date(item.completed_at * 1000).toLocaleTimeString(i18n.language, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return (
+    <li className="flex items-center gap-3 px-5 py-2.5 text-sm">
+      <span className="w-12 shrink-0 text-xs tabular-nums text-muted">{time}</span>
+      <span className="min-w-0 flex-1 truncate" title={item.title ?? undefined}>
+        {item.title ?? t("dash.untitled")}
+      </span>
+      <span className="shrink-0 text-xs text-muted">
+        {item.nick ? `@${item.nick}` : t("dash.anon")}
+      </span>
+    </li>
   );
 }
 
