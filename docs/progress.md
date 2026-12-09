@@ -530,6 +530,29 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   se reparte antes que lo repetido (ya en el catálogo o subiéndose/subido por
   otro trabajo); los repetidos se importan igual, se marcan «Repetido» y se
   suben al final. **Simulado** (pruebas y panel en local).
+- Reparto alterno (coordinador 0.1.33–0.1.34, desplegado el 2026-12-09): 1 película
+  y 5 episodios por turno (ajustable en Ajustes, «off» = orden de siempre);
+  cada tipo del estreno más antiguo al más nuevo y, en series, de S01E01 en
+  adelante. Si un tipo se acaba sigue el otro; la prioridad manual y «nuevo
+  antes que repetido» siguen mandando. La fecha se copia a `jobs.dispatch_date`
+  con triggers (desde `content_meta` o, si falta, TMDB) para seguir eligiendo
+  con un índice. **Simulado** (pruebas; en una copia de la base con ~580 000
+  trabajos, elegir < 1 ms). Desplegado; orden observado en producción.
+- Metadatos de catálogo: `reborn-coordinator import-meta CATALOGO.db` lee
+  `pelis`/`series` (fecha, categoría, géneros) en solo lectura y guarda los
+  géneros como ids de TMDB (`genres`, `content_genres`). Con moria: 30 271
+  películas y 9 125 series, todas las de la cola con fecha. Importado en
+  producción.
+- Enlaces marcados caídos por error: `reset-unavailable movie|series
+  [--apply]` (o Ajustes → «Enlaces marcados caídos») devuelve a la cola como
+  nuevos los trabajos fallidos o en espera por enlace caído; otros fallos no se
+  tocan. Ejecutado en producción para películas (72 717); series no.
+- Títulos que TMDB no conoce (ids propios del catálogo, p. ej. 333432 «Looney
+  Tunes»): van al final de su tipo y el panel, el catálogo público, las listas
+  y Newznab usan título, sinopsis y portada del catálogo, indicando el origen
+  (`meta_source` = `tmdb` | `catalog`; atributo Newznab `metasource`). Todo
+  queda en `content_meta`: el archivo de moria no hace falta tras importarlo.
+  **Validado real** (producción: moria importada, reparto observado).
 - Importación de archivos de cualquier tamaño: el panel los envía por partes
   de ~2 MB con progreso; se aceptan comillas tipográficas y se avisa si la
   línea es del otro tipo. Índices para paginar y reparto por estado: con
