@@ -446,7 +446,6 @@ fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, Y
 
     let mut offset = 0u64;
     let mut part_end: Option<u64> = None;
-    let mut data = Vec::new();
     if part.is_some() {
         let l = lines.next().ok_or(YencError::MissingPart)?;
         if !l.starts_with(b"=ypart ") {
@@ -460,6 +459,22 @@ fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, Y
         part_end = num(&l, "end");
     }
 
+    // Pre-size the output buffer from the declared part/file length plus one
+    // line of slack so `out.reserve(line.len())` never triggers a final-line
+    // doubling when escapes make the last line slightly longer than its decoded
+    // bytes. Clamped to `body.len()` so untrusted headers cannot over-allocate.
+    let expected_cap = part_end
+        .and_then(|end| end.checked_sub(offset))
+        .or_else(|| part.is_none().then_some(file_size))
+        .map_or(body.len(), |n| {
+            usize::try_from(n)
+                .unwrap_or(body.len())
+                .saturating_add(256)
+                .min(body.len())
+        });
+    let mut data = Vec::with_capacity(expected_cap);
+    let decode_line = select_line_decoder();
+
     let end_line = loop {
         let l = match lines.next() {
             Some(l) => l,
@@ -468,15 +483,7 @@ fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, Y
         if l.starts_with(b"=yend") {
             break String::from_utf8_lossy(l).into_owned();
         }
-        let mut it = l.iter();
-        while let Some(&c) = it.next() {
-            if c == b'=' {
-                let n = it.next().ok_or(YencError::DanglingEscape)?;
-                data.push(n.wrapping_sub(64).wrapping_sub(42));
-            } else {
-                data.push(c.wrapping_sub(42));
-            }
-        }
+        decode_line(l, &mut data)?;
     };
 
     let declared: Option<u64> = num(&end_line, "size");
@@ -530,6 +537,169 @@ fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, Y
         pcrc32,
         file_crc32,
     })
+}
+
+type LineDecoder = fn(&[u8], &mut Vec<u8>) -> Result<(), YencError>;
+
+fn select_line_decoder() -> LineDecoder {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            decode_line_avx2_entry
+        } else {
+            decode_line_sse2
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        decode_line_neon
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        decode_line_scalar
+    }
+}
+
+/// WIDTH = 0 selects scalar decoding and never calls `write_chunk`.
+///
+/// # Safety
+/// Given WIDTH readable source and writable destination bytes, `write_chunk`
+/// must subtract 42 from all WIDTH bytes, store them to `dst`, and return the
+/// length of the prefix before the first `=` escape byte (WIDTH if none).
+/// Subsequent writes overwrite the stored bytes from the first escape onward.
+#[inline(always)]
+unsafe fn decode_line_with<const WIDTH: usize>(
+    line: &[u8],
+    out: &mut Vec<u8>,
+    write_chunk: impl Fn(*const u8, *mut u8) -> usize,
+) -> Result<(), YencError> {
+    if line.is_empty() {
+        return Ok(());
+    }
+    let start = out.len();
+    // Every encoded byte produces at most one decoded byte (`=X` produces 1
+    // from 2), so `line.len()` is a strict upper bound for this line.
+    out.reserve(line.len());
+    let src = line.as_ptr();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let len = line.len();
+    let mut i = 0usize;
+    let mut w = 0usize;
+
+    // SAFETY: `dst` has at least `len` writable bytes and `w <= i` holds as an
+    // invariant, so `len - w >= len - i`. Every chunk call checks
+    // `i + WIDTH <= len`, guaranteeing WIDTH readable bytes in `src` and WIDTH
+    // writable bytes in `dst`. Scalar writes check `i < len` (and `i + 1 < len`
+    // for escapes). `set_len(start + w)` only runs on `Ok`, exposing exactly
+    // the initialized decoded bytes.
+    unsafe {
+        while i < len {
+            let mut scalar_end = len;
+            if WIDTH != 0 && i + WIDTH <= len {
+                let clean = write_chunk(src.add(i), dst.add(w));
+                i += clean;
+                w += clean;
+                if clean == WIDTH {
+                    continue;
+                }
+                if i + 1 >= len {
+                    return Err(YencError::DanglingEscape);
+                }
+                dst.add(w).write((*src.add(i + 1)).wrapping_sub(64 + 42));
+                w += 1;
+                i += 2;
+                // Finish part of a chunk in scalar code after an early hit
+                // to avoid repeatedly scanning the same bytes in dense data.
+                if clean >= WIDTH / 4 {
+                    continue;
+                }
+                scalar_end = (i + WIDTH / 2).min(len);
+            }
+            while i < scalar_end {
+                let c = *src.add(i);
+                if c == b'=' {
+                    if i + 1 >= len {
+                        return Err(YencError::DanglingEscape);
+                    }
+                    dst.add(w).write((*src.add(i + 1)).wrapping_sub(64 + 42));
+                    i += 2;
+                    w += 1;
+                } else {
+                    dst.add(w).write(c.wrapping_sub(42));
+                    i += 1;
+                    w += 1;
+                }
+            }
+        }
+        out.set_len(start + w);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn decode_line_scalar(line: &[u8], out: &mut Vec<u8>) -> Result<(), YencError> {
+    // SAFETY: The zero-width decoder does not call the chunk writer.
+    unsafe { decode_line_with::<0>(line, out, |_, _| unreachable!()) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn decode_line_avx2_entry(line: &[u8], out: &mut Vec<u8>) -> Result<(), YencError> {
+    // SAFETY: `select_line_decoder` checks `is_x86_feature_detected!("avx2")`
+    // before returning this function pointer.
+    unsafe { decode_line_avx2(line, out) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_line_avx2(line: &[u8], out: &mut Vec<u8>) -> Result<(), YencError> {
+    use std::arch::x86_64::*;
+
+    // SAFETY: The caller detected AVX2. Each call receives 32 valid bytes per
+    // buffer, stores all 32 decoded bytes, and returns the prefix before `=`.
+    unsafe {
+        decode_line_with::<32>(line, out, |src, dst| {
+            let raw = _mm256_loadu_si256(src.cast());
+            let eq = _mm256_cmpeq_epi8(raw, _mm256_set1_epi8(b'=' as i8));
+            let decoded = _mm256_sub_epi8(raw, _mm256_set1_epi8(42));
+            _mm256_storeu_si256(dst.cast(), decoded);
+            (_mm256_movemask_epi8(eq) as u32).trailing_zeros() as usize
+        })
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn decode_line_sse2(line: &[u8], out: &mut Vec<u8>) -> Result<(), YencError> {
+    use std::arch::x86_64::*;
+
+    // SAFETY: SSE2 is baseline on x86_64. Each call receives 16 valid bytes per
+    // buffer, stores all 16 decoded bytes, and returns the prefix before `=`.
+    unsafe {
+        decode_line_with::<16>(line, out, |src, dst| {
+            let raw = _mm_loadu_si128(src.cast());
+            let eq = _mm_cmpeq_epi8(raw, _mm_set1_epi8(b'=' as i8));
+            let decoded = _mm_sub_epi8(raw, _mm_set1_epi8(42));
+            _mm_storeu_si128(dst.cast(), decoded);
+            (_mm_movemask_epi8(eq) as u16).trailing_zeros() as usize
+        })
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn decode_line_neon(line: &[u8], out: &mut Vec<u8>) -> Result<(), YencError> {
+    use std::arch::aarch64::*;
+
+    const LANES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    // SAFETY: NEON is baseline on aarch64. Each call receives 16 valid bytes
+    // per buffer, stores all 16 decoded bytes, and returns the prefix before `=`.
+    unsafe {
+        decode_line_with::<16>(line, out, |src, dst| {
+            let raw = vld1q_u8(src);
+            let eq = vceqq_u8(raw, vdupq_n_u8(b'='));
+            let decoded = vsubq_u8(raw, vdupq_n_u8(42));
+            vst1q_u8(dst, decoded);
+            usize::from(vminvq_u8(vornq_u8(vld1q_u8(LANES.as_ptr()), eq))).min(16)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -783,5 +953,128 @@ mod tests {
         let mut out2 = Vec::new();
         encode_part(&all_escaped, &hdr("esc.bin", all_escaped.len()), &mut out2).unwrap();
         assert_eq!(decode_part(&out2).unwrap().data, all_escaped);
+    }
+
+    fn decode_line_reference(line: &[u8], out: &mut Vec<u8>) -> Result<(), YencError> {
+        let mut it = line.iter();
+        while let Some(&c) = it.next() {
+            if c == b'=' {
+                let n = it.next().ok_or(YencError::DanglingEscape)?;
+                out.push(n.wrapping_sub(64).wrapping_sub(42));
+            } else {
+                out.push(c.wrapping_sub(42));
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_decode_line_matches_reference(line: &[u8]) {
+        let mut expected_buf = b"prefix".to_vec();
+        let expected = decode_line_reference(line, &mut expected_buf);
+
+        let check = |name, decode: LineDecoder| {
+            let mut actual_buf = b"prefix".to_vec();
+            let actual = decode(line, &mut actual_buf);
+            assert_eq!(
+                actual,
+                expected,
+                "{name} status differs for {} bytes",
+                line.len()
+            );
+            if expected.is_ok() {
+                assert_eq!(
+                    actual_buf,
+                    expected_buf,
+                    "{name} output differs for {} bytes",
+                    line.len()
+                );
+            } else {
+                assert_eq!(
+                    actual_buf,
+                    b"prefix",
+                    "{name} mutated out len on error for {} bytes",
+                    line.len()
+                );
+            }
+        };
+
+        check("dispatch", select_line_decoder());
+        check("scalar", decode_line_scalar);
+        #[cfg(target_arch = "x86_64")]
+        {
+            check("SSE2", decode_line_sse2);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                check("AVX2", decode_line_avx2_entry);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        check("NEON", decode_line_neon);
+    }
+
+    #[test]
+    fn decode_line_matches_reference_at_boundaries_and_escapes() {
+        // Lengths around every SIMD width (0..=140, plus 256 and 1025).
+        let raw_clean: Vec<u8> = (0..1025usize)
+            .map(|i| {
+                let b = (i % 256) as u8;
+                if b == b'=' { b'A' } else { b }
+            })
+            .collect();
+        for len in (0..=70).chain([127, 128, 129, 255, 256, 1025]) {
+            assert_decode_line_matches_reference(&raw_clean[..len]);
+        }
+
+        // Single escape placed at every lane offset (0..=64) including trailing dangling '='.
+        for len in 1..=65 {
+            for pos in 0..len {
+                let mut line = raw_clean[..len].to_vec();
+                line[pos] = b'=';
+                assert_decode_line_matches_reference(&line);
+            }
+        }
+
+        // Dense escapes: consecutive `==` pairs, alternating `=X`, and trailing dangling `=`.
+        for len in 0..=70 {
+            let mut dense = Vec::with_capacity(len * 2 + 1);
+            for i in 0..len {
+                dense.push(b'=');
+                dense.push((i % 256) as u8);
+            }
+            assert_decode_line_matches_reference(&dense);
+            dense.push(b'=');
+            assert_decode_line_matches_reference(&dense);
+        }
+
+        // All 256 byte values both unescaped and escaped.
+        for b in 0..=255u8 {
+            let mut line = vec![b'Z'; 40];
+            line[15] = b'=';
+            line[16] = b;
+            line[31] = b'=';
+            line[32] = b;
+            assert_decode_line_matches_reference(&line);
+        }
+    }
+
+    #[test]
+    fn decode_part_preallocates_without_overshooting_malformed_ypart() {
+        // Normal part: single allocation with no final-line doubling.
+        let data = random_data(716_800);
+        let mut article = Vec::new();
+        encode_part(&data, &hdr("prealloc.bin", data.len()), &mut article).unwrap();
+        let decoded = decode_part(&article).unwrap();
+        assert_eq!(decoded.data, data);
+        assert!(
+            decoded.data.capacity() <= data.len() + 256,
+            "unexpected growth: cap={} len={}",
+            decoded.data.capacity(),
+            data.len()
+        );
+
+        // Hostile huge `=ypart end=` must be clamped to `body.len()` (no OOM).
+        let hostile = b"=ybegin part=1 total=1 line=128 size=4 name=bad.bin\r\n=ypart begin=1 end=999999999999\r\nABCD\r\n=yend size=4 part=1\r\n";
+        let decoded = decode_part(hostile).unwrap();
+        assert_eq!(decoded.data.len(), 4);
+        assert!(decoded.data.capacity() <= hostile.len());
     }
 }
