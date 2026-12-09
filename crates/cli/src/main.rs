@@ -89,6 +89,9 @@ enum Cmd {
         nzb: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Number of parallel NNTP connections (default: configured profile connections).
+        #[arg(long)]
+        connections: Option<usize>,
     },
     /// Restore original names after downloading a random-name NZB.
     Restore { manifest: PathBuf, dir: PathBuf },
@@ -1046,9 +1049,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Cmd::Download { nzb, out } => {
+        Cmd::Download {
+            nzb,
+            out,
+            connections,
+        } => {
             let ctx = WorkerContext::open(paths, config, secrets).map_err(e2s)?;
-            let nntp = ctx.nntp_config(ctx.profile().map_err(e2s)?).map_err(e2s)?;
+            let profile = ctx.profile().map_err(e2s)?;
+            let nntp = ctx.nntp_config(profile).map_err(e2s)?;
+            let dl_opts = reborn_transfer::verify::DownloadOptions::with_connections(
+                connections.unwrap_or_else(|| profile.connections()),
+            );
             let bytes = std::fs::read(&nzb).map_err(|e| e.to_string())?;
             let parsed = reborn_nzb::Nzb::parse(&bytes).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -1057,9 +1068,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let mut file = tokio::fs::File::create(&tmp)
                     .await
                     .map_err(|e| e.to_string())?;
-                let d = reborn_transfer::verify::download_file(&nntp, f, Some(&mut file))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let d = match reborn_transfer::verify::download_file_with_options(
+                    &nntp,
+                    f,
+                    Some(&mut file),
+                    dl_opts,
+                )
+                .await
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e.to_string());
+                    }
+                };
+                drop(file);
                 let name = reborn_transfer::naming::sanitize_file_name(&d.name);
                 let name = if name.is_empty() {
                     format!("file-{i}")
@@ -1068,6 +1092,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 };
                 let target = out.join(&name);
                 if target.exists() {
+                    let _ = std::fs::remove_file(&tmp);
                     return Err(format!("{} already exists", target.display()));
                 }
                 std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
