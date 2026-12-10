@@ -71,6 +71,17 @@ enum Cmd {
         /// Maximum RAM for streaming PAR 2.0 recovery buffers (e.g. "128 MiB").
         #[arg(long)]
         par2_max_ram: Option<ByteSize>,
+        /// Optional password for encrypted .7z / .7z.001..NNN NZB sources
+        /// (read automatically from <meta type="password"> or {{password}} when omitted).
+        #[arg(
+            long,
+            env = "REBORN_ARCHIVE_PASSWORD",
+            conflicts_with = "password_file"
+        )]
+        password: Option<String>,
+        /// File containing the archive password for encrypted NZB sources.
+        #[arg(long, conflicts_with = "password")]
+        password_file: Option<PathBuf>,
     },
     /// Sanitize container metadata (MKV/WebM) in streaming without re-encoding
     /// or altering tracks, subtitles, fonts or seek offsets. Useful outside Usenet.
@@ -92,9 +103,9 @@ enum Cmd {
     },
     /// Restore original names after downloading a random-name NZB.
     Restore { manifest: PathBuf, dir: PathBuf },
-    /// Diagnose a link: resolve it with AllDebrid and stream it into memory
+    /// Diagnose a link or local .nzb file: resolve it and stream it into memory
     /// (nothing is written to disk, nothing is posted) measuring speed,
-    /// SHA-256, peak memory and HTTP Range support.
+    /// SHA-256, peak memory and range/seek support.
     Probe {
         link: String,
         /// Download every file completely (default: first 512 MB of each).
@@ -103,6 +114,16 @@ enum Cmd {
         /// Download at most this many MB per file (ignored with --full).
         #[arg(long, default_value_t = 512)]
         limit_mb: u64,
+        /// Optional password for encrypted .7z / .7z.001..NNN NZB sources.
+        #[arg(
+            long,
+            env = "REBORN_ARCHIVE_PASSWORD",
+            conflicts_with = "password_file"
+        )]
+        password: Option<String>,
+        /// File containing the archive password for encrypted NZB sources.
+        #[arg(long, conflicts_with = "password")]
+        password_file: Option<PathBuf>,
     },
     /// Show configuration (no secrets) and current availability.
     Status,
@@ -601,9 +622,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             link,
             full,
             limit_mb,
+            password,
+            password_file,
         } => {
+            let archive_password = load_archive_password(password, password_file)?;
             let ctx = WorkerContext::open(paths, config, secrets).map_err(e2s)?;
-            probe(&ctx, &link, full, limit_mb).await?;
+            probe(&ctx, &link, archive_password.as_deref(), full, limit_mb).await?;
         }
         Cmd::Status => {
             println!("Config file: {}", paths.config_file.display());
@@ -941,10 +965,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             sanitize_media,
             par2,
             par2_max_ram,
+            password,
+            password_file,
         } => {
             if links.is_empty() {
                 return Err("give at least one link".into());
             }
+            let archive_password = load_archive_password(password, password_file)?;
             if let Some(d) = max_download {
                 config.limits.download = d;
             }
@@ -986,7 +1013,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let observer = Arc::new(runner::RunObserver::default());
                 let reporter = spawn_reporter(Arc::clone(&observer));
                 let r = ctx
-                    .run_link(&link, &control, Some(observer), attempts)
+                    .run_link_with_password(
+                        &link,
+                        archive_password.as_deref(),
+                        &control,
+                        Some(observer),
+                        attempts,
+                    )
                     .await;
                 reporter.abort();
                 eprintln!();
@@ -1172,17 +1205,48 @@ fn spawn_reporter(observer: Arc<runner::RunObserver>) -> tokio::task::JoinHandle
     })
 }
 
-async fn probe(ctx: &WorkerContext, link: &str, full: bool, limit_mb: u64) -> Result<(), String> {
+fn load_archive_password(
+    password: Option<String>,
+    password_file: Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = password_file {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read password file '{}': {e}", path.display()))?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+    }
+    Ok(password.filter(|p| !p.is_empty()))
+}
+
+async fn probe(
+    ctx: &WorkerContext,
+    link: &str,
+    archive_password: Option<&str>,
+    full: bool,
+    limit_mb: u64,
+) -> Result<(), String> {
     use futures::StreamExt;
     use reborn_core::ResumableSha256;
     use reborn_worker::runner::WorkerError;
     let e2s = |e: WorkerError| e.to_string();
-    let provider = ctx.alldebrid().map_err(e2s)?;
-    let resolved = reborn_worker::runner::resolve_link(&provider, link)
-        .await
-        .map_err(e2s)?;
+    let is_nzb = reborn_worker::runner::is_local_nzb_path(link)
+        || link.starts_with("https://nzbindex.com/download/");
+    let (resolved, nzb_sources, provider) = if is_nzb {
+        let (r, srcs) = ctx
+            .resolve_nzb_source(link, archive_password)
+            .await
+            .map_err(e2s)?;
+        (r, Some(srcs), None)
+    } else {
+        let p = ctx.alldebrid().map_err(e2s)?;
+        let r = reborn_worker::runner::resolve_link(&p, link)
+            .await
+            .map_err(e2s)?;
+        (r, None, Some(p))
+    };
     println!(
-        "provider: alldebrid · files: {} · source id: {}",
+        "provider: {} · files: {} · source id: {}",
+        resolved.provider,
         resolved.files.len(),
         resolved.source_id.as_deref().unwrap_or("-")
     );
@@ -1206,18 +1270,26 @@ async fn probe(ctx: &WorkerContext, link: &str, full: bool, limit_mb: u64) -> Re
                 .map(|s| ByteSize(s).to_string())
                 .unwrap_or("?".into())
         );
-        let src = reborn_worker::runner::open_source(&provider, &resolved, i)
-            .await
-            .map_err(e2s)?;
-        // Name as reported by each source (the URL itself is never printed).
-        let unlock_name = match &f.source_file_id {
-            Some(l) => provider
-                .client()
-                .download_url(l)
-                .await
-                .ok()
-                .and_then(|(_, u)| u.filename),
-            None => None,
+        let (src, unlock_name) = if let Some(srcs) = &nzb_sources {
+            (Arc::clone(&srcs[i]), None)
+        } else {
+            let provider = provider.as_ref().expect("alldebrid provider");
+            let src = Arc::from(
+                reborn_worker::runner::open_source(provider, &resolved, i)
+                    .await
+                    .map_err(e2s)?,
+            );
+            // Name as reported by each source (the URL itself is never printed).
+            let unlock_name = match &f.source_file_id {
+                Some(l) => provider
+                    .client()
+                    .download_url(l)
+                    .await
+                    .ok()
+                    .and_then(|(_, u)| u.filename),
+                None => None,
+            };
+            (src, unlock_name)
         };
         let start = std::time::Instant::now();
         let mut opened = src.open(0).await.map_err(|e| e.to_string())?;

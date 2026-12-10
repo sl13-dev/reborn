@@ -1457,6 +1457,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2088,14 +2094,17 @@ dependencies = [
 name = "reborn-worker"
 version = "0.1.28"
 dependencies = [
+ "aes",
  "async-trait",
  "bytes",
+ "cbc",
  "crc32fast",
  "data-encoding",
  "directories",
  "futures",
  "jiff",
  "keyring",
+ "lzma-rust2",
  "reborn-core",
  "reborn-nntp",
  "reborn-nzb",

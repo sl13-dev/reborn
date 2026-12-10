@@ -65,7 +65,10 @@ se usa (sin mostrarlos) y si ahora mismo se puede trabajar.
 ```sh
 reborn transfer "https://hoster.example/archivo"
 reborn transfer ENLACE1 ENLACE2 --out ~/nzb
+reborn transfer ./pelicula.nzb --out ~/nzb
 ```
+
+También acepta archivos `.nzb` locales (incluidos lanzamientos en `.7z` o volúmenes partidos `.7z.001`..`.7z.NNN` con cifrado `7zAES`): la contraseña se lee automáticamente de `<meta type="password">` dentro del propio `.nzb` o del patrón `{{contraseña}}` en el nombre del archivo, y los `.par2` originales se filtran porque reborn genera sus propios volúmenes PAR2 limpios sobre el vídeo extraído sin escribir archivos temporales en disco.
 
 Genera un `.nzb` y un **manifiesto privado** (`.manifest.json`) con los nombres
 originales y su SHA-256. Los archivos se publican siempre con nombres
@@ -81,6 +84,7 @@ Opciones de `transfer`:
 | `--par2` | `5` | % de redundancia PAR2 (`0` = sin PAR2) |
 | `--obfuscate` | `strong` / `standard` | Ocultación de cabeceras por artículo o por trabajo |
 | `--no-sanitize-media` | | No limpiar los metadatos MKV |
+| `--password-file` / `--password` | `pass.txt` | Contraseña manual para archivos `.7z` cifrados en un `.nzb` (también vía `REBORN_ARCHIVE_PASSWORD`) |
 
 Si se corta (Ctrl-C, red, reinicio), vuelve a lanzar el mismo comando:
 continúa donde iba sin volver a publicar lo ya publicado.

@@ -30,6 +30,20 @@ pub(crate) fn is_nzb_index_link(link: &str) -> bool {
         .is_some_and(|url| url.starts_with(NZBINDEX_DOWNLOAD))
 }
 
+/// True when `link` refers to a local `.nzb` file path (not an `http(s)://`
+/// or `magnet:` URI).
+pub fn is_local_nzb_path(link: &str) -> bool {
+    let trimmed = link.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("magnet:")
+    {
+        return false;
+    }
+    std::path::Path::new(trimmed)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
+}
+
 enum LinkSource {
     AllDebrid(AllDebridProvider),
     Usenet(Vec<Arc<dyn ByteSource>>),
@@ -343,7 +357,7 @@ impl WorkerContext {
         link: &str,
         max_attempts: u32,
     ) -> Result<Option<ResolvedLink>, WorkerError> {
-        if is_nzb_index_link(link) {
+        if is_nzb_index_link(link) || is_local_nzb_path(link) {
             return Ok(None);
         }
         let provider = self.alldebrid()?;
@@ -500,7 +514,9 @@ impl WorkerContext {
     }
 
     pub(crate) fn can_overlap(&self, link: &str) -> bool {
-        !is_nzb_index_link(link) && self.config.upload_profiles().len() == 1
+        !is_nzb_index_link(link)
+            && !is_local_nzb_path(link)
+            && self.config.upload_profiles().len() == 1
     }
 
     pub(crate) fn engine(
@@ -576,17 +592,73 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
-        self.run_link_with_options(
-            link,
-            control,
-            observer,
-            max_attempts,
-            true,
-            None,
-            None,
-            false,
-        )
-        .await
+        self.run_link_with_password(link, None, control, observer, max_attempts)
+            .await
+    }
+
+    /// Like [`Self::run_link`], passing an optional archive password override
+    /// for encrypted `.7z` / `.7z.001..NNN` NZB sources (otherwise taken from
+    /// `<meta type="password">` in the NZB XML or `{{password}}` in the file
+    /// name).
+    pub async fn run_link_with_password(
+        &self,
+        link: &str,
+        archive_password: Option<&str>,
+        control: &TransferControl,
+        observer: Option<Arc<RunObserver>>,
+        max_attempts: u32,
+    ) -> Result<JobResult, WorkerError> {
+        let r = self
+            .run_link_inner(
+                link,
+                archive_password,
+                None,
+                control,
+                observer,
+                max_attempts,
+                true,
+                None,
+                None,
+                false,
+            )
+            .await;
+        match &r {
+            Ok(_) => self.status.clear_error(),
+            Err(WorkerError::Transfer(TransferError::Cancelled)) => {}
+            Err(_) if control.is_cancelled() => {}
+            Err(e) => self.status.record_worker_error(e, false),
+        }
+        r
+    }
+
+    /// Resolves a local `.nzb` file or NZBIndex URL into streamable
+    /// [`ByteSource`]s (automatically unpacking `.7z` / `.7z.001..NNN`
+    /// archives and filtering `.par2` files) without posting anything. Used by
+    /// `reborn probe` and tests.
+    pub async fn resolve_nzb_source(
+        &self,
+        link: &str,
+        archive_password: Option<&str>,
+    ) -> Result<(ResolvedLink, Vec<Arc<dyn ByteSource>>), WorkerError> {
+        let plan = self.plan_accounts(true)?;
+        let fetch = plan.fetch.clone().unwrap_or(NzbFetch::SEQUENTIAL);
+        let (src, resolved) = if is_local_nzb_path(link) {
+            self.resolve_local_nzb(std::path::Path::new(link.trim()), archive_password, fetch)
+                .await?
+        } else if let Some(nzb_link) = reborn_provider_alldebrid::normalize_link(link)
+            .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD))
+        {
+            self.resolve_nzb(&nzb_link, archive_password, fetch).await?
+        } else {
+            return Err(SourceError::Unsupported(
+                "expected a local .nzb file or NZBIndex download URL".into(),
+            )
+            .into());
+        };
+        let LinkSource::Usenet(sources) = src else {
+            unreachable!();
+        };
+        Ok((resolved, sources))
     }
 
     /// Same as [`Self::run_link`], allowing coordinated runs to disable PAR2
@@ -607,6 +679,7 @@ impl WorkerContext {
         let r = self
             .run_link_inner(
                 link,
+                None,
                 None,
                 control,
                 observer,
@@ -645,6 +718,7 @@ impl WorkerContext {
         let r = self
             .run_link_inner(
                 link,
+                None,
                 Some(resolved),
                 control,
                 observer,
@@ -668,6 +742,7 @@ impl WorkerContext {
     async fn run_link_inner(
         &self,
         link: &str,
+        archive_password: Option<&str>,
         prefetched: Option<&ResolvedLink>,
         control: &TransferControl,
         observer: Option<Arc<RunObserver>>,
@@ -697,17 +772,27 @@ impl WorkerContext {
         if let Some(o) = &observer {
             o.queued.store(false, Ordering::Relaxed);
         }
+        let local_nzb = is_local_nzb_path(link);
         let normalized = reborn_provider_alldebrid::normalize_link(link);
         let nzb_link = normalized
             .as_deref()
             .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
+        let is_nzb_source = local_nzb || nzb_link.is_some();
         // Which accounts post and fetch (see `plan_accounts`).
-        let plan = self.plan_accounts(nzb_link.is_some())?;
+        let plan = self.plan_accounts(is_nzb_source)?;
         let engine = self.engine(&plan, par2_allowed, coordinated)?;
-        let (source, resolved) = if let Some(pre) = prefetched.filter(|_| nzb_link.is_none()) {
+        let (source, resolved) = if let Some(pre) = prefetched.filter(|_| !is_nzb_source) {
             // Resolved while a previous job was still uploading: reuse it.
             let provider = self.alldebrid()?;
             (LinkSource::AllDebrid(provider), pre.clone())
+        } else if local_nzb {
+            self.nntp_pool.close_all().await;
+            let fetch = plan.fetch.clone().unwrap_or(NzbFetch::SEQUENTIAL);
+            let path = std::path::Path::new(link.trim());
+            tokio::select! {
+                result = self.with_retries(max_attempts, || self.resolve_local_nzb(path, archive_password, fetch.clone())) => result?,
+                _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+            }
         } else if let Some(nzb_link) = nzb_link {
             // Release any idle upload sockets before `resolve_nzb` inspects
             // or downloads from Usenet so shared accounts never exceed their
@@ -715,7 +800,7 @@ impl WorkerContext {
             self.nntp_pool.close_all().await;
             let fetch = plan.fetch.clone().unwrap_or(NzbFetch::SEQUENTIAL);
             tokio::select! {
-                result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link, fetch.clone())) => result?,
+                result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link, archive_password, fetch.clone())) => result?,
                 _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
             }
         } else {
@@ -918,9 +1003,44 @@ impl WorkerContext {
         let _ = s.save(&self.paths.counters_file());
     }
 
+    async fn resolve_local_nzb(
+        &self,
+        path: &std::path::Path,
+        archive_password: Option<&str>,
+        fetch: NzbFetch,
+    ) -> Result<(LinkSource, ResolvedLink), SourceError> {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            SourceError::Unsupported(format!("cannot read NZB '{}': {e}", path.display()))
+        })?;
+        if meta.len() > reborn_nzb::DEFAULT_MAX_NZB_BYTES as u64 {
+            return Err(SourceError::Unsupported(
+                "NZB exceeds the import limit".into(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| {
+            SourceError::Unsupported(format!("cannot read NZB '{}': {e}", path.display()))
+        })?;
+        let digest = sha2::Sha256::digest(&bytes);
+        let normalized_link = format!("nzb:sha256:{}", data_encoding::HEXLOWER.encode(&digest));
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local.nzb");
+        self.resolve_nzb_bytes(
+            bytes,
+            label,
+            normalized_link,
+            "NZB",
+            archive_password,
+            fetch,
+        )
+        .await
+    }
+
     async fn resolve_nzb(
         &self,
         link: &str,
+        archive_password: Option<&str>,
         fetch: NzbFetch,
     ) -> Result<(LinkSource, ResolvedLink), SourceError> {
         let guid = link
@@ -939,20 +1059,6 @@ impl WorkerContext {
             .ok_or_else(|| {
                 SourceError::Unsupported("expected a direct NZBIndex NZB link".into())
             })?;
-        let nntp = self
-            .source_profile()
-            .and_then(|profile| self.nntp_config(profile))
-            .map_err(|e| SourceError::Auth(e.to_string()))?;
-        // The other download accounts (often other backbones) are asked for
-        // articles the main one lacks.
-        let fallbacks = self
-            .config
-            .download_profiles()
-            .into_iter()
-            .skip(1)
-            .map(|p| self.nntp_config(p))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| SourceError::Auth(e.to_string()))?;
         let http = guarded_client(NetPolicy::STRICT, reborn_providers::http::USER_AGENT)
             .map_err(|e| SourceError::Network(e.without_url().to_string()))?;
         let mut response = http
@@ -1008,35 +1114,188 @@ impl WorkerContext {
             }
             bytes.extend_from_slice(&chunk);
         }
+        self.resolve_nzb_bytes(
+            bytes,
+            link,
+            link.into(),
+            "NZBIndex",
+            archive_password,
+            fetch,
+        )
+        .await
+    }
+
+    async fn resolve_nzb_bytes(
+        &self,
+        bytes: Vec<u8>,
+        label: &str,
+        normalized_link: String,
+        provider_name: &str,
+        archive_password: Option<&str>,
+        fetch: NzbFetch,
+    ) -> Result<(LinkSource, ResolvedLink), SourceError> {
+        let nntp = self
+            .source_profile()
+            .and_then(|profile| self.nntp_config(profile))
+            .map_err(|e| SourceError::Auth(e.to_string()))?;
+        // The other download accounts (often other backbones) are asked for
+        // articles the main one lacks.
+        let fallbacks = self
+            .config
+            .download_profiles()
+            .into_iter()
+            .skip(1)
+            .map(|p| self.nntp_config(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SourceError::Auth(e.to_string()))?;
+
         let xml = reborn_nzb::decode_indexer_xml(bytes)
             .map_err(|e| SourceError::Unexpected(e.to_string()))?;
         let (nzb, _) = reborn_nzb::Nzb::parse_indexer(xml.as_bytes())
             .map_err(|e| SourceError::Unexpected(e.to_string()))?;
+        let password = crate::sevenz::extract_nzb_password(&nzb.meta, label, archive_password);
+
+        // Pre-filter PAR2 files (and obvious non-archive `.bin` entries) before
+        // touching Usenet: `Engine` generates a fresh PAR2 set over the clean
+        // republished media so incoming PAR2 volumes must never be re-posted.
+        let mut candidate_files = Vec::new();
+        for file in nzb.files {
+            let subj_name = reborn_nzb::published_file_name(&file.subject);
+            if crate::sevenz::is_par2_file(subj_name) {
+                continue;
+            }
+            candidate_files.push(file);
+        }
+        if candidate_files.is_empty() {
+            return Err(SourceError::Unsupported(
+                "NZB contains no eligible files".into(),
+            ));
+        }
+
+        // Reuse one NNTP connection across every candidate file in the NZB and
+        // capture the leading 64 decoded bytes of segment 1 for magic sniffing.
+        let inspected = crate::nzb_source::NzbByteSource::inspect_batch_with_fallbacks(
+            nntp,
+            fallbacks,
+            candidate_files,
+        )
+        .await?;
+
+        enum ItemSlot {
+            Direct(SourceFile, Arc<dyn ByteSource>),
+            SingleSevenZip(crate::sevenz::VolumeSlice),
+            SplitGroup(String),
+        }
+        let mut slots: Vec<ItemSlot> = Vec::new();
+        let mut split_groups: std::collections::HashMap<
+            String,
+            Vec<(u32, crate::sevenz::VolumeSlice)>,
+        > = std::collections::HashMap::new();
+
+        for item in inspected {
+            // Skip PAR2 files detected either by inspected name or magic header.
+            if crate::sevenz::is_par2_file(&item.name) || item.head_bytes.starts_with(b"PAR2\0PKT")
+            {
+                continue;
+            }
+            // Skip junk `.bin` files unless their magic bytes identify a real
+            // 7-Zip archive or video container (obfuscated `.bin` uploads).
+            if is_bin(&item.name) && !looks_like_archive_or_media(&item.head_bytes) {
+                continue;
+            }
+            let nzb_src = Arc::new(item.source.with_fetch(fetch.clone()));
+            let dyn_src: Arc<dyn ByteSource> = nzb_src.clone();
+
+            if let Some((group_key, vol_num)) = crate::sevenz::split_7z_volume(&item.name) {
+                let is_new = !split_groups.contains_key(&group_key);
+                split_groups.entry(group_key.clone()).or_default().push((
+                    vol_num,
+                    crate::sevenz::VolumeSlice {
+                        source: dyn_src,
+                        nzb: Some(nzb_src),
+                        offset: 0,
+                        size: item.size,
+                        head_cache: if vol_num == 1 {
+                            item.head_bytes
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                ));
+                if is_new {
+                    slots.push(ItemSlot::SplitGroup(group_key));
+                }
+            } else if crate::sevenz::is_7z_archive(&item.name, &item.head_bytes) {
+                slots.push(ItemSlot::SingleSevenZip(crate::sevenz::VolumeSlice {
+                    source: dyn_src,
+                    nzb: Some(nzb_src),
+                    offset: 0,
+                    size: item.size,
+                    head_cache: item.head_bytes,
+                }));
+            } else {
+                slots.push(ItemSlot::Direct(
+                    SourceFile {
+                        name: item.name,
+                        path: Vec::new(),
+                        size: Some(item.size),
+                        source_file_id: None,
+                    },
+                    dyn_src,
+                ));
+            }
+        }
+
         let mut files = Vec::new();
         let mut sources: Vec<Arc<dyn ByteSource>> = Vec::new();
-        for file in nzb.files {
-            let name = reborn_nzb::published_file_name(&file.subject);
-            if is_bin(name) {
-                continue;
+        for slot in slots {
+            match slot {
+                ItemSlot::Direct(sf, src) => {
+                    files.push(sf);
+                    sources.push(src);
+                }
+                ItemSlot::SingleSevenZip(vol) => {
+                    let concat = Arc::new(crate::sevenz::ConcatByteSource::new(vec![vol])?);
+                    let archive =
+                        crate::sevenz::SevenZipArchive::open(concat, password.as_deref()).await?;
+                    for entry in archive.entries {
+                        files.push(SourceFile {
+                            name: entry.name,
+                            path: entry.path,
+                            size: Some(entry.size),
+                            source_file_id: None,
+                        });
+                        sources.push(entry.source);
+                    }
+                }
+                ItemSlot::SplitGroup(key) => {
+                    let mut vols = split_groups.remove(&key).unwrap_or_default();
+                    vols.sort_by_key(|(n, _)| *n);
+                    for (idx, (num, _)) in vols.iter().enumerate() {
+                        let expected = (idx as u32) + 1;
+                        if *num != expected {
+                            return Err(SourceError::Gone(format!(
+                                "incomplete split 7z archive '{key}': expected volume {expected:03}, found {num:03}"
+                            )));
+                        }
+                    }
+                    let slices: Vec<_> = vols.into_iter().map(|(_, s)| s).collect();
+                    let concat = Arc::new(crate::sevenz::ConcatByteSource::new(slices)?);
+                    let archive =
+                        crate::sevenz::SevenZipArchive::open(concat, password.as_deref()).await?;
+                    for entry in archive.entries {
+                        files.push(SourceFile {
+                            name: entry.name,
+                            path: entry.path,
+                            size: Some(entry.size),
+                            source_file_id: None,
+                        });
+                        sources.push(entry.source);
+                    }
+                }
             }
-            let (source, size, name) = crate::nzb_source::NzbByteSource::inspect_with_fallbacks(
-                nntp.clone(),
-                fallbacks.clone(),
-                file,
-            )
-            .await?;
-            let source = source.with_fetch(fetch.clone());
-            if is_bin(&name) {
-                continue;
-            }
-            files.push(SourceFile {
-                name,
-                path: Vec::new(),
-                size: Some(size),
-                source_file_id: None,
-            });
-            sources.push(Arc::new(source));
         }
+
         if files.is_empty() {
             return Err(SourceError::Unsupported(
                 "NZB contains no eligible files".into(),
@@ -1045,8 +1304,8 @@ impl WorkerContext {
         Ok((
             LinkSource::Usenet(sources),
             ResolvedLink {
-                provider: "NZBIndex".into(),
-                normalized_link: link.into(),
+                provider: provider_name.into(),
+                normalized_link,
                 source_id: None,
                 files,
             },
@@ -1195,6 +1454,16 @@ fn account(
 fn is_bin(name: &str) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin"))
+}
+
+/// True when leading decoded bytes identify a 7-Zip archive or common video
+/// container (MKV/WebM, MP4/MOV, AVI), preventing obfuscated `.bin` uploads
+/// from being silently dropped.
+fn looks_like_archive_or_media(head: &[u8]) -> bool {
+    head.starts_with(&crate::sevenz::SEVENZ_MAGIC)
+        || head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        || (head.len() >= 8 && &head[4..8] == b"ftyp")
+        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI ")
 }
 
 fn totals(p: &[Arc<Progress>]) -> (u64, u64) {

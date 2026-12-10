@@ -846,7 +846,9 @@ fn fail_request(ctx: &WorkerContext, a: &proto::Assignment, e: &WorkerError) -> 
     };
     let retry_after_secs = unavailable
         .filter(|m| !m.starts_with("DELAYED_INVALID_ID") && !m.starts_with("STREAM_INVALID_GEN_ID"))
-        .filter(|_| !crate::runner::is_nzb_index_link(&a.link))
+        .filter(|_| {
+            !crate::runner::is_nzb_index_link(&a.link) && !crate::runner::is_local_nzb_path(&a.link)
+        })
         .map(|_| UNAVAILABLE_RETRY_SECS);
     proto::FailRequest {
         assignment_id: a.assignment_id.clone(),

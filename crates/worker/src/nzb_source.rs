@@ -69,6 +69,16 @@ impl Default for NzbFetch {
     }
 }
 
+/// Result of inspecting the leading segment of one NZB file entry.
+pub struct InspectedNzbFile {
+    pub source: NzbByteSource,
+    pub size: u64,
+    pub name: String,
+    /// Leading decoded bytes (up to 64 bytes) from segment 1, captured at zero
+    /// extra network cost for container/archive magic-byte detection.
+    pub head_bytes: Vec<u8>,
+}
+
 /// NNTP-backed source for one already parsed NZB file.
 pub struct NzbByteSource {
     config: NntpConfig,
@@ -101,54 +111,157 @@ impl NzbByteSource {
         fallbacks: Vec<NntpConfig>,
         file: NzbFile,
     ) -> Result<(Self, u64, String), SourceError> {
-        let mut segments = file.segments;
-        segments.sort_by_key(|s| s.number);
-        let first = segments
-            .first()
-            .ok_or_else(|| SourceError::Unexpected("NZB has no segments".into()))?;
+        let mut results = Self::inspect_batch_with_fallbacks(config, fallbacks, vec![file]).await?;
+        let item = results
+            .pop()
+            .ok_or_else(|| SourceError::Unexpected("NZB inspection returned no files".into()))?;
+        Ok((item.source, item.size, item.name))
+    }
+
+    /// Inspects segment 1 of every entry in `files`, reusing a single NNTP
+    /// connection across the whole batch (instead of opening one TLS handshake
+    /// per volume on multi-part archives) and returning leading magic bytes.
+    pub async fn inspect_batch_with_fallbacks(
+        config: NntpConfig,
+        fallbacks: Vec<NntpConfig>,
+        files: Vec<NzbFile>,
+    ) -> Result<Vec<InspectedNzbFile>, SourceError> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut conn = NntpConnection::connect(&config)
             .await
             .map_err(map_nntp_error)?;
-        let part = match read_part(&mut conn, &config, first).await {
-            Err(SourceError::Gone(why)) => {
-                let body = from_fallbacks(&fallbacks, &first.message_id)
-                    .await
-                    .ok_or(SourceError::Gone(why))?;
-                decode_segment(first, &body)?
+        let shared_fallbacks = Arc::new(fallbacks);
+        let mut out = Vec::with_capacity(files.len());
+        for file in files {
+            let mut segments = file.segments;
+            segments.sort_by_key(|s| s.number);
+            let first = segments
+                .first()
+                .ok_or_else(|| SourceError::Unexpected("NZB has no segments".into()))?;
+            let part =
+                read_part_with_fallbacks(&mut conn, &config, &shared_fallbacks, first).await?;
+            reborn_yenc::validate_name(&part.name)
+                .map_err(|_| SourceError::Unexpected("invalid yEnc file name".into()))?;
+            if part.offset != 0 || part.data.is_empty() || part.data.len() as u64 > part.file_size {
+                conn.quit().await;
+                return Err(SourceError::Changed);
             }
-            r => r?,
-        };
+            let name = quoted_subject_name(&file.subject).unwrap_or_else(|| part.name.clone());
+            if name.is_empty()
+                || name.len() > 255
+                || name.trim() != name
+                || name.chars().any(char::is_control)
+            {
+                conn.quit().await;
+                return Err(SourceError::Unexpected("invalid NZB file name".into()));
+            }
+            let size = part.file_size;
+            let head_bytes = part.data[..part.data.len().min(64)].to_vec();
+            let source = Self {
+                config: config.clone(),
+                fallbacks: Arc::clone(&shared_fallbacks),
+                segments: Arc::new(segments),
+                size,
+                name: name.clone(),
+                part_len: part.data.len() as u64,
+                fetch: NzbFetch::default(),
+            };
+            out.push(InspectedNzbFile {
+                source,
+                size,
+                name,
+                head_bytes,
+            });
+        }
         conn.quit().await;
-        reborn_yenc::validate_name(&part.name)
-            .map_err(|_| SourceError::Unexpected("invalid yEnc file name".into()))?;
-        if part.offset != 0 || part.data.is_empty() || part.data.len() as u64 > part.file_size {
-            return Err(SourceError::Changed);
-        }
-        let name = quoted_subject_name(&file.subject).unwrap_or_else(|| part.name.clone());
-        if name.is_empty()
-            || name.len() > 255
-            || name.trim() != name
-            || name.chars().any(char::is_control)
-        {
-            return Err(SourceError::Unexpected("invalid NZB file name".into()));
-        }
-        let size = part.file_size;
-        let source = Self {
-            config,
-            fallbacks: Arc::new(fallbacks),
-            segments: Arc::new(segments),
-            size,
-            name: name.clone(),
-            part_len: part.data.len() as u64,
-            fetch: NzbFetch::default(),
-        };
-        Ok((source, size, name))
+        Ok(out)
     }
 
     /// Sets how many connections and pipelined commands download articles.
     pub fn with_fetch(mut self, fetch: NzbFetch) -> Self {
         self.fetch = fetch.normalized();
         self
+    }
+
+    /// Reads the exact byte range `[start, end)` using a single NNTP
+    /// connection, fetching only the segments covering that range (for
+    /// example, an archive's trailing End Header or a 16-byte CBC seek IV).
+    pub async fn read_exact_range(&self, start: u64, end: u64) -> Result<Vec<u8>, SourceError> {
+        if start > end || end > self.size {
+            return Err(SourceError::Unexpected(
+                "NZB range exceeds file size".into(),
+            ));
+        }
+        let wanted = usize::try_from(end - start)
+            .map_err(|_| SourceError::Unexpected("NZB range too large".into()))?;
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        let mut config = self.config.clone();
+        config.io_timeout_secs = config.io_timeout_secs.min(DOWNLOAD_IO_TIMEOUT_SECS);
+        let mut conn = NntpConnection::connect(&config)
+            .await
+            .map_err(map_nntp_error)?;
+
+        let mut idx = start
+            .checked_div(self.part_len)
+            .map_or(0, |i| usize::try_from(i).unwrap_or(usize::MAX))
+            .min(self.segments.len().saturating_sub(1));
+
+        // Probe the guessed segment and adjust if part sizes are non-uniform.
+        let mut part =
+            read_part_with_fallbacks(&mut conn, &config, &self.fallbacks, &self.segments[idx])
+                .await?;
+        while part.offset > start && idx > 0 {
+            idx -= 1;
+            part =
+                read_part_with_fallbacks(&mut conn, &config, &self.fallbacks, &self.segments[idx])
+                    .await?;
+        }
+        while part.offset.saturating_add(part.data.len() as u64) <= start
+            && idx + 1 < self.segments.len()
+        {
+            idx += 1;
+            part =
+                read_part_with_fallbacks(&mut conn, &config, &self.fallbacks, &self.segments[idx])
+                    .await?;
+        }
+
+        let mut out = Vec::with_capacity(wanted);
+        let mut cursor = start;
+        loop {
+            let part_start = part.offset;
+            let part_end = part_start
+                .checked_add(part.data.len() as u64)
+                .ok_or(SourceError::Changed)?;
+            if part.file_size != self.size || part.data.is_empty() || part_end > self.size {
+                conn.quit().await;
+                return Err(SourceError::Changed);
+            }
+            if cursor < part_start || cursor >= part_end {
+                conn.quit().await;
+                return Err(SourceError::Changed);
+            }
+            let from = (cursor - part_start) as usize;
+            let to = (end.min(part_end) - part_start) as usize;
+            out.extend_from_slice(&part.data[from..to]);
+            cursor = end.min(part_end);
+            if cursor >= end {
+                break;
+            }
+            idx += 1;
+            if idx >= self.segments.len() {
+                conn.quit().await;
+                return Err(SourceError::Changed);
+            }
+            part =
+                read_part_with_fallbacks(&mut conn, &config, &self.fallbacks, &self.segments[idx])
+                    .await?;
+        }
+        conn.quit().await;
+        Ok(out)
     }
 }
 
@@ -183,12 +296,9 @@ impl ByteSource for NzbByteSource {
             .min(self.segments.len());
         if guess > 0 && guess < self.segments.len() {
             let segment = &self.segments[guess];
-            let body = first
-                .conn
-                .body(&segment.message_id)
-                .await
-                .map_err(map_nntp_error)?;
-            let part = decode_segment(segment, &body)?;
+            let part =
+                read_part_with_fallbacks(&mut first.conn, &pool.config, &pool.fallbacks, segment)
+                    .await?;
             if part.offset == guess as u64 * self.part_len {
                 start = guess;
             }
@@ -625,6 +735,23 @@ fn map_nntp_error(e: NntpError) -> SourceError {
         // Unexpected replies or protocol violations do not fix themselves by
         // asking again.
         e => SourceError::Unexpected(reborn_core::redact(&e.to_string())),
+    }
+}
+
+async fn read_part_with_fallbacks(
+    conn: &mut NntpConnection,
+    config: &NntpConfig,
+    fallbacks: &[NntpConfig],
+    segment: &Segment,
+) -> Result<reborn_yenc::DecodedPart, SourceError> {
+    match read_part(conn, config, segment).await {
+        Err(SourceError::Gone(why)) => {
+            let body = from_fallbacks(fallbacks, &segment.message_id)
+                .await
+                .ok_or(SourceError::Gone(why))?;
+            decode_segment(segment, &body)
+        }
+        r => r,
     }
 }
 
